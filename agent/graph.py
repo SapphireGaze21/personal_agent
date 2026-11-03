@@ -40,6 +40,8 @@ def build_graph():
     graph.add_edge(START, "router")
 
     # Ingest pipeline: ingest → extract → dedup/conflict → plan → validate
+    # TODO: When orchestrator loop is wired into the graph, insert confirm_conflicts
+    # between orchestrator and planner (orchestrator -> confirm_conflicts -> planner).
     graph.add_edge("ingest", "task_extractor")
     graph.add_edge("task_extractor", "planner")
     graph.add_edge("planner", "validator")

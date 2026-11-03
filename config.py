@@ -62,3 +62,4 @@ POLICY_GATE_ENABLED = os.getenv("POLICY_GATE_ENABLED", "true").lower() in ("true
 VALIDATOR_ENABLED = os.getenv("VALIDATOR_ENABLED", "true").lower() in ("true", "1", "yes")
 DUPLICATE_CHECK_ENABLED = os.getenv("DUPLICATE_CHECK_ENABLED", "true").lower() in ("true", "1", "yes")
 CONFIRM_REQUIRED = os.getenv("CONFIRM_REQUIRED", "true").lower() in ("true", "1", "yes")
+CONFIRM_CONFLICTS = os.getenv("CONFIRM_CONFLICTS", "true").lower() in ("true", "1", "yes")

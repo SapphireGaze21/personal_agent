@@ -15,7 +15,7 @@ from agent.models import (
 )
 from agent.tools.registry import TOOL_REGISTRY, get_tool, all_tool_names
 from agent.tools.duplicate_checker import _validate_groups, _merge_task_group
-from agent.tools.conflict_resolver import _pick_by_heuristic
+from agent.tools.conflict_resolver import _pick_by_heuristic, resolve_conflicts
 
 
 # ─── Registry Tests ──────────────────────────────────────────────────────────
@@ -109,8 +109,8 @@ class TestDuplicateChecker(unittest.TestCase):
 # ─── Conflict Resolver Tests ─────────────────────────────────────────────────
 
 class TestConflictResolver(unittest.TestCase):
-    def _make_claim(self, date_val: date, source_kind: str, source_id: str) -> DeadlineClaim:
-        return DeadlineClaim(value=date_val, source=SourceRef(kind=source_kind, id=source_id))
+    def _make_claim(self, date_val: date, source_kind: str, source_id: str, source_time=None) -> DeadlineClaim:
+        return DeadlineClaim(value=date_val, source=SourceRef(kind=source_kind, id=source_id), source_time=source_time)
 
     def test_heuristic_prefers_email_over_lms(self):
         claims = [
@@ -118,8 +118,8 @@ class TestConflictResolver(unittest.TestCase):
             self._make_claim(date(2026, 10, 20), "email", "e1"),
         ]
         chosen, reason = _pick_by_heuristic(claims)
-        # Email claim should win
         self.assertEqual(chosen.source.kind, "email")
+        self.assertEqual(str(chosen.value), "2026-10-20")
 
     def test_heuristic_prefers_later_source_time(self):
         from datetime import datetime, timezone
@@ -136,8 +136,97 @@ class TestConflictResolver(unittest.TestCase):
             ),
         ]
         chosen, reason = _pick_by_heuristic(claims)
-        # Later source_time (Oct 7) should win
         self.assertEqual(str(chosen.value), "2026-10-20")
+
+    @patch("langchain_groq.ChatGroq")
+    def test_resolver_never_calls_llm(self, mock_chat_groq):
+        mock_chat_groq.side_effect = RuntimeError("LLM must not be called")
+        task = Task(
+            task_id="t1",
+            title="OS Lab",
+            task_type="lab",
+            deadline_claims=[
+                self._make_claim(date(2026, 10, 18), "lms", "lms1"),
+                self._make_claim(date(2026, 10, 20), "email", "e1"),
+            ],
+            sources=[SourceRef(kind="email", id="e1")],
+        )
+        tasks, records = resolve_conflicts([task], [])
+        self.assertEqual(len(records), 1)
+        mock_chat_groq.assert_not_called()
+
+    def test_newest_source_time_is_proposed(self):
+        from datetime import datetime, timezone
+        task = Task(
+            task_id="t1",
+            title="DBMS Project",
+            task_type="assignment",
+            deadline_claims=[
+                DeadlineClaim(
+                    value=date(2026, 10, 15),
+                    source=SourceRef(kind="lms", id="lms1"),
+                    source_time=datetime(2026, 10, 1, tzinfo=timezone.utc),
+                ),
+                DeadlineClaim(
+                    value=date(2026, 10, 25),
+                    source=SourceRef(kind="email", id="e1"),
+                    source_time=datetime(2026, 10, 5, tzinfo=timezone.utc),
+                ),
+            ],
+            sources=[SourceRef(kind="email", id="e1")],
+        )
+        tasks, records = resolve_conflicts([task], [])
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].proposed, "2026-10-25")
+        self.assertEqual(task.deadline, date(2026, 10, 25))
+
+    def test_email_beats_lms_when_no_timestamps(self):
+        task = Task(
+            task_id="t2",
+            title="SE Assignment",
+            task_type="assignment",
+            deadline_claims=[
+                self._make_claim(date(2026, 10, 18), "lms", "lms1"),
+                self._make_claim(date(2026, 10, 22), "email", "e1"),
+            ],
+            sources=[SourceRef(kind="email", id="e1")],
+        )
+        tasks, records = resolve_conflicts([task], [])
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].proposed, "2026-10-22")
+        self.assertEqual(task.deadline, date(2026, 10, 22))
+
+    def test_record_created_with_status_pending(self):
+        task = Task(
+            task_id="t3",
+            title="Networks Quiz",
+            task_type="quiz",
+            deadline_claims=[
+                self._make_claim(date(2026, 10, 12), "lms", "lms1"),
+                self._make_claim(date(2026, 10, 14), "email", "e1"),
+            ],
+            sources=[SourceRef(kind="email", id="e1")],
+        )
+        tasks, records = resolve_conflicts([task], [])
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].status, "pending")
+        self.assertIsNone(records[0].final)
+        self.assertEqual(records[0].proposed, "2026-10-14")
+        self.assertEqual(len(records[0].claims), 2)
+
+    def test_no_conflict_when_claims_agree(self):
+        task = Task(
+            task_id="t4",
+            title="Agreed Deadline Task",
+            task_type="assignment",
+            deadline_claims=[
+                self._make_claim(date(2026, 10, 20), "lms", "lms1"),
+                self._make_claim(date(2026, 10, 20), "email", "e1"),
+            ],
+            sources=[SourceRef(kind="email", id="e1")],
+        )
+        tasks, records = resolve_conflicts([task], [])
+        self.assertEqual(len(records), 0)
 
 
 # ─── Email Classifier Tests ───────────────────────────────────────────────────

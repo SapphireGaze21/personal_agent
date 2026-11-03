@@ -10,7 +10,7 @@ Invalid data raises an error at the boundary instead of failing three nodes late
 from __future__ import annotations
 from datetime import date, datetime, time
 from typing import Literal, List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 # ─── Raw Input Models (for Data Providers) ───────────────────
@@ -95,8 +95,21 @@ class ConflictRecord(BaseModel):
     task_id: str
     field: Literal["deadline", "title", "type"] = "deadline"
     claims: List[DeadlineClaim]
-    chosen: str
+    proposed: str
     reason: str                       # always shown to the student
+    status: Literal["pending", "confirmed", "overridden", "auto_accepted"] = "pending"
+    final: Optional[str] = None
+    chosen: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _sync_proposed_chosen(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            if "proposed" not in data and "chosen" in data:
+                data["proposed"] = data["chosen"]
+            elif "chosen" not in data and "proposed" in data:
+                data["chosen"] = data["proposed"]
+        return data
 
 
 # ─── Router Decision ────────────────────────────────────────

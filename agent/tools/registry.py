@@ -53,8 +53,8 @@ TOOL_REGISTRY: Dict[str, ToolEntry] = {
     "resolve_conflicts": ToolEntry(
         name="resolve_conflicts",
         fn=resolve_conflicts,
-        model_tier="small",
-        description="Resolves conflicting deadline claims between sources.",
+        model_tier="none",
+        description="proposes a deadline; a human confirms later",
         prerequisites=["tasks"],
     ),
     "estimate_effort": ToolEntry(
