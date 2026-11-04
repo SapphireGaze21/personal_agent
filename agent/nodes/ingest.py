@@ -1,77 +1,115 @@
 """
-Information Agent — reads dummy .txt data sources.
+Ingest node — fetches raw data through DataProvider and runs safety guard scans.
 
-Phase 0: Reads from local data/*.txt files.
-Phase 2+: Calls MCP servers for Calendar API, Gmail API, LMS.
+Milestone: M0 / M2
+
+Reads emails, LMS announcements, documents, and calendar events.
+Runs guard.scan_for_injection() on every ingested item to detect indirect prompt injections.
 """
 
+from __future__ import annotations
+import asyncio
+from typing import List, Dict, Any
 from pathlib import Path
-from agent.state import AgentState
+
+import config
+from ..models import RawEmail, RawLMSItem, RawDoc, CalendarEvent
+from ..providers.file_provider import FileProvider
+from ..safety.guard import scan_for_injection
 
 
-# Resolve data directory relative to this file's location
-DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
+def _run_async(coro):
+    """Safely run an async coroutine in sync execution contexts."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    import nest_asyncio
+    nest_asyncio.apply()
+    return loop.run_until_complete(coro)
 
 
-def _parse_block_file(filepath: Path, delimiter: str) -> list[dict]:
+def ingest(state: dict) -> dict:
+    """Ingest raw data sources via DataProvider and scan for injection patterns.
+
+    Populates:
+        - raw_emails: List[RawEmail]
+        - raw_lms: List[RawLMSItem]
+        - raw_docs: List[RawDoc]
+        - busy_events: List[CalendarEvent]
+        - source_status: Dict[str, str]
+        - warnings: List[str] if injection patterns are detected
+        - messages: List of progress logs
     """
-    Parse a block-delimited text file into a list of dicts.
+    provider = FileProvider()
 
-    Each block is separated by `delimiter` (e.g., '---EMAIL---')
-    and contains key: value pairs, one per line.
-    Blocks end with '---END---'.
-    """
-    if not filepath.exists():
-        return []
+    # 1. Fetch raw items asynchronously
+    async def _fetch_all():
+        from datetime import date, timedelta
+        today = date(2026, 10, 6)
+        horizon = today + timedelta(days=config.PLANNING_HORIZON_DAYS)
 
-    text = filepath.read_text(encoding="utf-8")
-    blocks = text.split(delimiter)
-    results = []
+        emails = await provider.get_emails(days=config.PLANNING_HORIZON_DAYS)
+        lms_items = await provider.get_lms_items()
+        docs = await provider.get_documents()
+        busy = await provider.get_busy_events(today, horizon)
+        return emails, lms_items, docs, busy
 
-    for block in blocks:
-        block = block.strip()
-        if not block or block == "---END---":
-            continue
+    emails, lms_items, docs, busy_events = _run_async(_fetch_all())
 
-        # Remove trailing ---END---
-        block = block.replace("---END---", "").strip()
+    warnings: List[str] = list(state.get("warnings", []))
+    messages: List[str] = []
 
-        entry: dict[str, str] = {}
-        for line in block.split("\n"):
-            line = line.strip()
-            if not line:
-                continue
-            # Split on first colon only — values may contain colons (e.g., times)
-            key, _, value = line.partition(":")
-            key = key.strip().lower().replace(" ", "_")
-            value = value.strip()
-            if key and value:
-                entry[key] = value
+    # 2. Run guard scan on emails
+    flagged_emails = 0
+    for e in emails:
+        text = f"{e.subject}\n{e.body}"
+        suspected, patterns = scan_for_injection(text)
+        if suspected:
+            flagged_emails += 1
+            warnings.append(
+                f"[Guard] Injection pattern detected in email '{e.id}' ({e.subject}): {patterns}"
+            )
 
-        if entry:
-            results.append(entry)
+    # 3. Run guard scan on LMS items
+    flagged_lms = 0
+    for item in lms_items:
+        text = f"{item.title}\n{item.content}"
+        suspected, patterns = scan_for_injection(text)
+        if suspected:
+            flagged_lms += 1
+            warnings.append(
+                f"[Guard] Injection pattern detected in LMS item '{item.id}' ({item.title}): {patterns}"
+            )
 
-    return results
+    # 4. Run guard scan on documents
+    flagged_docs = 0
+    for doc in docs:
+        suspected, patterns = scan_for_injection(doc.content)
+        if suspected:
+            flagged_docs += 1
+            warnings.append(
+                f"[Guard] Injection pattern detected in document '{doc.filename}': {patterns}"
+            )
 
+    source_status = {
+        "emails": "ok" if emails else "empty",
+        "lms": "ok" if lms_items else "empty",
+        "docs": "ok" if docs else "empty",
+        "calendar": "ok" if busy_events else "empty",
+    }
 
-def ingest(state: AgentState) -> dict:
-    """
-    Read all three dummy data sources and return parsed dicts.
-
-    Populates: raw_emails, raw_calendar, raw_lms
-    """
-    messages = []
-
-    # Read emails
-    raw_emails = _parse_block_file(DATA_DIR / "emails.txt", "---EMAIL---")
-    messages.append(f"[Ingest] Read {len(raw_emails)} emails from emails.txt")
-
-    # Read LMS announcements
-    raw_lms = _parse_block_file(DATA_DIR / "lms.txt", "---ANNOUNCEMENT---")
-    messages.append(f"[Ingest] Read {len(raw_lms)} LMS announcements from lms.txt")
+    messages.append(f"[Ingest] Loaded {len(emails)} emails from FileProvider ({flagged_emails} flagged by guard)")
+    messages.append(f"[Ingest] Loaded {len(lms_items)} LMS items from FileProvider ({flagged_lms} flagged by guard)")
+    messages.append(f"[Ingest] Loaded {len(docs)} documents from inbox ({flagged_docs} flagged by guard)")
+    messages.append(f"[Ingest] Loaded {len(busy_events)} busy calendar events")
 
     return {
-        "raw_emails": raw_emails,
-        "raw_lms": raw_lms,
+        "raw_emails": emails,
+        "raw_lms": lms_items,
+        "raw_docs": docs,
+        "busy_events": busy_events,
+        "source_status": source_status,
+        "warnings": warnings,
         "messages": messages,
     }

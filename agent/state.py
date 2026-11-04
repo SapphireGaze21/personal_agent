@@ -41,6 +41,15 @@ def _merge_lists(left: list, right: list) -> list:
     return left + right
 
 
+class ScheduleEntry(TypedDict):
+    """A scheduled block of study/work time in the plan."""
+    task_title: str
+    date: str              # YYYY-MM-DD
+    start_time: str        # HH:MM
+    end_time: str          # HH:MM
+    source: str            # traceability — which source this task came from
+
+
 class AgentState(TypedDict, total=False):
     run_id: str
     user_input: str
