@@ -33,12 +33,10 @@ def _pick_by_heuristic(claims: List[DeadlineClaim]) -> Tuple[DeadlineClaim, str]
         best = max(timed, key=lambda c: c.source_time)
         time_str = best.source_time.date().isoformat() if hasattr(best.source_time, "date") else str(best.source_time)
         return best, f"Latest source_time ({time_str}) from {best.source.kind}"
-
     # Email over LMS
-    email_claims = [c for c in claims if c.source.kind == "email"]
-    if email_claims:
-        return email_claims[0], "Email source preferred over LMS (no timestamps available)"
-
+    # email_claims = [c for c in claims if c.source.kind == "email"]
+    # if email_claims:
+    #     return email_claims[0], "Email source preferred over LMS (no timestamps available)"
     # Default to first claim
     return claims[0], "No heuristic applicable, using first claim"
 
@@ -60,7 +58,7 @@ def resolve_conflicts(
 
     for task in tasks:
         # Only resolve if there are 2+ distinct deadline values
-        distinct_values = list({str(cl.value) for cl in task.deadline_claims})
+        distinct_values = list({str(dlclaim.value) for dlclaim in task.deadline_claims})
         if len(distinct_values) <= 1:
             continue
 

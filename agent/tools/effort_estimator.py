@@ -27,7 +27,7 @@ class EffortEstimate(BaseModel):
 
 
 EFFORT_HOURS_MIN = 0.5
-EFFORT_HOURS_MAX = 40.0
+EFFORT_HOURS_MAX = 10.0
 
 
 def _get_tool_llm() -> ChatGroq:
