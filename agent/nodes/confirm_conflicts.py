@@ -34,7 +34,7 @@ def confirm_conflicts(state: dict) -> dict:
     """
     conflicts = state.get("conflicts", [])
     if not conflicts:
-        return state
+        return {}  # FIX 2: nothing changed → empty partial update (not the whole state)
 
     # Identify pending records
     pending_records = [
@@ -42,7 +42,7 @@ def confirm_conflicts(state: dict) -> dict:
         if (c.status if hasattr(c, "status") else c.get("status")) == "pending"
     ]
     if not pending_records:
-        return state
+        return {}  # FIX 2: nothing changed
 
     tasks = state.get("tasks", [])
     task_map: Dict[str, Any] = {}
@@ -51,7 +51,8 @@ def confirm_conflicts(state: dict) -> dict:
         if tid:
             task_map[tid] = t
 
-    warnings = state.get("warnings", [])
+    # FIX 2: start EMPTY — only new warnings are returned (reducer appends them).
+    warnings: List[str] = []
 
     # If CONFIRM_CONFLICTS is False, auto-accept proposals (for test/ablation)
     if not config.CONFIRM_CONFLICTS:
@@ -81,8 +82,8 @@ def confirm_conflicts(state: dict) -> dict:
                 f"Conflict for task '{task_title}': auto-accepted proposed deadline '{proposed}' (CONFIRM_CONFLICTS=False)"
             )
 
-        state["warnings"] = warnings
-        return state
+        # FIX 2: partial update — updated tasks/conflicts + only the new warnings
+        return {"tasks": tasks, "conflicts": conflicts, "warnings": warnings}
 
     # Human-in-the-loop: ask human for EACH pending conflict
     for rec in pending_records:
@@ -171,6 +172,6 @@ def confirm_conflicts(state: dict) -> dict:
             else:
                 task["deadline"] = d_obj
 
-    state["warnings"] = warnings
-    return state
+    # FIX 2: partial update — updated tasks/conflicts + only the new warnings
+    return {"tasks": tasks, "conflicts": conflicts, "warnings": warnings}
 

@@ -57,7 +57,8 @@ def ingest(state: dict) -> dict:
 
     emails, lms_items, docs, busy_events = _run_async(_fetch_all())
 
-    warnings: List[str] = list(state.get("warnings", []))
+    # FIX 2: start EMPTY — `warnings` has a reducer (old + new), so return only new ones.
+    warnings: List[str] = []
     messages: List[str] = []
 
     # 2. Run guard scan on emails

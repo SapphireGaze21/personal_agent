@@ -31,12 +31,12 @@ EFFORT_HOURS_MAX = 10.0
 
 
 def _get_tool_llm() -> ChatGroq:
-    api_key = config.GROQ_API_KEY or os.getenv("GROQ_API_KEY", "")
+    api_key = config.GROQ_API_KEY
     return ChatGroq(
         model=config.TOOL_MODEL,
         temperature=0.0,
         max_tokens=512,
-        groq_api_key=api_key or "mock_key",
+        groq_api_key=api_key ,#insert key
     )
 
 
@@ -46,15 +46,19 @@ def _zero_shot_estimate(task: Task, llm: ChatGroq) -> Optional[EffortEstimate]:
         "Estimate how many hours this academic task will take to complete.\n"
         f"Task: {task.title}\n"
         f"Type: {task.task_type}\n"
+        # `x or "unknown"`: if the field is None or empty, use the fallback text instead
         f"Course: {task.course or 'unknown'}\n"
         f"Notes: {task.notes or 'none'}\n\n"
         f"Return effort_hours (float, between {EFFORT_HOURS_MIN} and {EFFORT_HOURS_MAX}), "
         f"a one-sentence reason, and confidence (0 to 1)."
     )
+    # with_structured_output forces the LLM's answer into the EffortEstimate shape,
+    # so we get a Python object back instead of free text we would have to parse.
     structured_llm = llm.with_structured_output(EffortEstimate)
     try:
         return structured_llm.invoke([HumanMessage(content=prompt)])
     except Exception:
+        # Any API or parsing failure becomes None. The caller treats None as "no estimate".
         return None
 
 
@@ -89,7 +93,7 @@ def estimate_effort(
     Returns:
         Updated task list with effort_hours, effort_reason, effort_confidence filled in.
     """
-    api_key = config.GROQ_API_KEY or os.getenv("GROQ_API_KEY", "")
+    api_key = config.GROQ_API_KEY 
     mode = config.EFFORT_MODE
 
     for task in tasks:
@@ -98,6 +102,8 @@ def estimate_effort(
 
         estimate: Optional[EffortEstimate] = None
 
+        # knn is the only mode that can be "not ready". If it returns None, we
+        # warn and switch this task to zero_shot. Other modes always try the LLM.
         if mode == "knn":
             estimate = _knn_estimate(task)
             if estimate is None:
@@ -110,12 +116,15 @@ def estimate_effort(
         else:
             mode_for_task = "zero_shot"
 
+        # Only call the LLM if knn didn't already produce an answer.
+        # Without an API key we can't call it, so skip this task with a warning.
         if estimate is None:
             if not api_key:
                 warnings.append(f"No API key — skipping effort estimation for '{task.title}'")
                 continue
             llm = _get_tool_llm()
             if mode_for_task in ("zero_shot", "rag_llm"):
+                # Conditional expression: picks one of two functions in one line
                 estimate = (
                     _rag_llm_estimate(task, llm)
                     if mode_for_task == "rag_llm"
@@ -132,6 +141,8 @@ def estimate_effort(
                 f"Effort estimator returned invalid hours ({estimate.effort_hours}) "
                 f"for '{task.title}', clamping to range [{EFFORT_HOURS_MIN}, {EFFORT_HOURS_MAX}]"
             )
+            # Clamp: min() caps the value at MAX, then max() floors it at MIN.
+            # EffortEstimate is a pydantic model and can't be edited in place, so build a new one.
             estimate = EffortEstimate(
                 effort_hours=max(EFFORT_HOURS_MIN, min(EFFORT_HOURS_MAX, estimate.effort_hours)),
                 reason=estimate.reason,

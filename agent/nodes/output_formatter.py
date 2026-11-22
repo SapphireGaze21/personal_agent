@@ -34,13 +34,16 @@ def output_formatter(state: AgentState) -> dict:
         lines.append("")
         lines.append(f"TASKS IDENTIFIED ({len(tasks)}):")
         lines.append("─" * 42)
-        for t in sorted(tasks, key=lambda x: x.get("deadline", "9999")):
-            deadline = t.get("deadline", "none")
-            effort = t.get("effort_hours", 0)
-            source = t.get("source", "?")
-            ttype = t.get("task_type", "?")
+        # FIX: use `or` instead of .get(key, default) — .get only falls back when the key
+        # is MISSING; here keys exist but hold None (e.g. course=None) → crash in f-string/sort.
+        for t in sorted(tasks, key=lambda x: str(x.get("deadline") or "9999")):
+            deadline = t.get("deadline") or "none"
+            effort = t.get("effort_hours") or 0
+            source = t.get("source") or "?"
+            ttype = t.get("task_type") or "?"
+            course = t.get("course") or "?"
             lines.append(
-                f"  • [{t.get('course', '?'):>4}] {t['title']}"
+                f"  • [{course:>4}] {t.get('title') or '?'}"
             )
             lines.append(
                 f"         deadline={deadline}  effort={effort}h  "

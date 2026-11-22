@@ -116,7 +116,7 @@ def _get_orch_llm() -> ChatGroq:
 
 def orchestrator_llm(state: dict) -> dict:
     """Orchestrator node: selects next tool or finish based on workspace status."""
-    status_text = generate_workspace_status(state)
+    status_text = generate_workspace_status(state) #current situation
     messages = list(state.get("messages", []))
     trace_messages: List[str] = []
 
@@ -149,13 +149,11 @@ def orchestrator_llm(state: dict) -> dict:
             response: AIMessage = llm.invoke(convo)
             if response.tool_calls:
                 chosen_call = response.tool_calls[0]
-            else:
-                # LLM responded with text instead of tool call — finish
-                chosen_call = {
-                    "name": "finish",
-                    "args": {"summary": response.content or "Completed pipeline."},
-                    "id": "call_finish",
-                }
+            # FIX: a plain-text reply (no tool call) is NOT treated as "finish" anymore.
+            # Before, the LLM chatting after extract_tasks ended the loop early, so
+            # check_duplicates / resolve_conflicts / estimate_effort never ran.
+            # Now chosen_call stays None → the deterministic fallback below picks the
+            # next unfinished step (and only picks "finish" when everything is done).
         except Exception as exc:
             has_real_key = False
 
@@ -219,9 +217,14 @@ def orchestrator_llm(state: dict) -> dict:
     messages.append(ai_msg)
     messages.append(trace_msg)
 
-    state["messages"] = messages
-    state["pending_tool_call"] = chosen_call
-    return state
+    # FIX 2: return only the keys this node changed (a "partial update").
+    # Returning the whole `state` re-sends reducer fields (messages/warnings/trace),
+    # and LangGraph appends them again → lists double every loop.
+    new_messages = messages[len(state.get("messages", [])):]   # only what we added above
+    return {
+        "messages": new_messages,
+        "pending_tool_call": chosen_call,
+    }
 
 
 # ─── 4. Policy Gate Node ─────────────────────────────────────────────────────
@@ -248,31 +251,33 @@ def policy_gate(state: dict) -> dict:
         unclassified_emails_count=unclassified_count,
     )
 
-    state["gate_decision"] = decision
-    messages = list(state.get("messages", []))
-    warnings = list(state.get("warnings", []))
+    # FIX 2: start EMPTY and collect only what this node adds/changes,
+    # then return that partial dict (never `return state` — reducers would double lists).
+    updates: Dict[str, Any] = {"gate_decision": decision}
+    new_messages: List[Any] = []
+    new_warnings: List[str] = []
 
     if decision == "blocked":
         call_id = pending_call.get("id", "call_blocked")
         err_msg = f"Error / Policy violation: {reason}"
         # A blocked call produces an error message the LLM sees
         tool_msg = ToolMessage(content=err_msg, tool_call_id=call_id)
-        messages.append(tool_msg)
-        messages.append(f"[PolicyGate] BLOCKED tool '{tool_name}': {reason}")
-        warnings.append(f"Policy gate blocked tool '{tool_name}': {reason}")
+        new_messages.append(tool_msg)
+        new_messages.append(f"[PolicyGate] BLOCKED tool '{tool_name}': {reason}")
+        new_warnings.append(f"Policy gate blocked tool '{tool_name}': {reason}")
         # Count the attempt and record signature to prevent repeated loops
-        state["tool_calls_made"] = tool_calls_made + 1
-        state["last_tool_signature"] = hash_tool_call(tool_name, tool_args)
+        updates["tool_calls_made"] = tool_calls_made + 1
+        updates["last_tool_signature"] = hash_tool_call(tool_name, tool_args)
 
     elif decision == "budget_exceeded":
         warn_msg = f"Policy gate budget exceeded ({config.MAX_TOOL_CALLS} calls). Forcing transition to planner."
-        messages.append(f"[PolicyGate] {warn_msg}")
-        warnings.append(warn_msg)
-        state["orchestrator_done"] = True
+        new_messages.append(f"[PolicyGate] {warn_msg}")
+        new_warnings.append(warn_msg)
+        updates["orchestrator_done"] = True
 
-    state["messages"] = messages
-    state["warnings"] = warnings
-    return state
+    updates["messages"] = new_messages
+    updates["warnings"] = new_warnings
+    return updates
 
 
 # ─── 5. Dispatch Node ────────────────────────────────────────────────────────
@@ -290,6 +295,9 @@ def dispatch(state: dict) -> dict:
 
     messages = list(state.get("messages", []))
     warnings = list(state.get("warnings", []))
+    # FIX 2: remember starting lengths so we can return ONLY the new items at the end.
+    # (Tools below append into `warnings` directly, so we slice instead of starting empty.)
+    start_msgs, start_warns = len(messages), len(warnings)
 
     if tool_name == "finish":
         summary = tool_args.get("summary", "Orchestrator finished processing data.")
@@ -387,9 +395,17 @@ def dispatch(state: dict) -> dict:
             extracted_dicts.append(t)
     state["extracted_tasks"] = extracted_dicts
 
-    state["messages"] = messages
-    state["warnings"] = warnings
-    return state
+    # FIX 2: return a partial update — plain keys this node may have written,
+    # plus only the NEW messages/warnings (reducer fields must not be re-sent whole).
+    written_keys = (
+        "tool_calls_made", "last_tool_signature", "orchestrator_done",
+        "email_verdicts", "tasks", "duplicate_groups", "dedup_done",
+        "conflicts", "conflicts_done", "extracted_tasks",
+    )
+    updates: Dict[str, Any] = {k: state[k] for k in written_keys if k in state}
+    updates["messages"] = messages[start_msgs:]
+    updates["warnings"] = warnings[start_warns:]
+    return updates
 
 
 # ─── 6. Conditional Edge Routing ─────────────────────────────────────────────

@@ -173,7 +173,7 @@ class ValidationResult(BaseModel):
 
 EventType = Literal[
     "run_start", "run_end", "route_decision", "ingest_source", "guard_scan",
-    "llm_call", "llm_decision", "gate_decision", "tool_call", "tool_result", "state_update",
+    "node_span", "llm_call", "llm_decision", "gate_decision", "tool_call", "tool_result", "state_update",
     "retrieval", "memory_read", "memory_write", "mcp_call",
     "dedup_decision", "conflict_resolution", "effort_estimate",
     "plan_proposed", "validation", "retry", "fallback",

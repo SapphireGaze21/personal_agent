@@ -46,7 +46,7 @@ def router(state: dict) -> dict:
         state["route"] = "unclear"
         state["route_confidence"] = 0.0
         state["router_reason"] = "Empty user input"
-        return state
+        return _router_updates(state)  # FIX 2: partial update
 
     # If no real API key is configured, fallback deterministically
     api_key = config.GROQ_API_KEY or os.getenv("GROQ_API_KEY", "")
@@ -64,7 +64,7 @@ def router(state: dict) -> dict:
             state["route"] = "unclear"
             state["route_confidence"] = 0.0
             state["router_reason"] = "No GROQ_API_KEY found in environment"
-        return state
+        return _router_updates(state)  # FIX 2: partial update
 
     try:
         llm = _get_router_llm()
@@ -101,4 +101,10 @@ def router(state: dict) -> dict:
             state["route_confidence"] = 0.0
             state["router_reason"] = f"Router fallback due to: {type(exc).__name__}"
 
-    return state
+    return _router_updates(state)
+
+
+def _router_updates(state: dict) -> dict:
+    """FIX 2: return only the 3 routing keys (partial update), not the whole state,
+    so reducer fields like warnings/trace aren't re-appended."""
+    return {k: state[k] for k in ("route", "route_confidence", "router_reason")}

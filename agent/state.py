@@ -74,6 +74,12 @@ class AgentState(TypedDict, total=False):
     conflicts: List[ConflictRecord]
     tool_calls_made: int
     last_tool_signature: str
+    pending_tool_call: dict 
+    gate_decision: str               # "allowed" | "blocked" | "budget_exceeded"
+    orchestrator_done: bool
+    dedup_done: bool
+    conflicts_done: bool
+    extracted_tasks: List[dict] #legacy planner input
 
     # ─── Planning ───────────────────────────────────────────────
     planner_mode: Literal["full", "replan"]
