@@ -29,7 +29,7 @@ TIMEZONE = os.getenv("TIMEZONE", "Asia/Kolkata")
 ROUTER_MODEL = os.getenv("ROUTER_MODEL", "llama-3.1-8b-instant")
 TOOL_MODEL = os.getenv("TOOL_MODEL", "llama-3.1-8b-instant")
 ORCH_MODEL = os.getenv("ORCH_MODEL", "llama-3.3-70b-versatile")
-DEDUP_MODEL = os.getenv("DEDUP_MODEL", "llama-3.3-70b-versatile")
+DEDUP_MODEL = os.getenv("DEDUP_MODEL", TOOL_MODEL)  # small tier: defaults to the same small model as the other tools
 PLANNER_MODEL = os.getenv("PLANNER_MODEL", "llama-3.3-70b-versatile")
 
 # ─── Thresholds & Limits ────────────────────────────────────
@@ -41,7 +41,7 @@ MAX_PLAN_RETRIES = int(os.getenv("MAX_PLAN_RETRIES", "3"))
 STUDY_DAY_START = os.getenv("STUDY_DAY_START", "08:00")
 STUDY_DAY_END = os.getenv("STUDY_DAY_END", "20:00")
 SLOT_MINUTES = int(os.getenv("SLOT_MINUTES", "30"))
-MAX_STUDY_HOURS_PER_DAY = float(os.getenv("MAX_STUDY_HOURS_PER_DAY", "6.0"))
+MAX_STUDY_HOURS_PER_DAY = float(os.getenv("MAX_STUDY_HOURS_PER_DAY", "12.0"))  # raised from 6 (note: legacy planner doesn't read this yet)
 PLANNING_HORIZON_DAYS = int(os.getenv("PLANNING_HORIZON_DAYS", "14"))
 
 # ─── Effort Estimation ──────────────────────────────────────

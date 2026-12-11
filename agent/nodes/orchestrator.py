@@ -22,49 +22,12 @@ from langchain_groq import ChatGroq
 import config
 from ..models import RawEmail, RawLMSItem, Task, EmailVerdict
 from ..safety.policy import check_tool_policy, hash_tool_call
-from ..tools.registry import get_tool, all_tool_names
+from ..tools.registry import TOOL_REGISTRY
 
 
 # ─── 1. Tool Schemas for bind_tools() ────────────────────────────────────────
 
-class classify_emails(BaseModel):
-    """Classifies raw emails as academic or not academic."""
-    reason: str = Field(description="One sentence explaining why you are classifying emails now.")
-
-
-class extract_tasks(BaseModel):
-    """Extracts structured academic tasks from academic emails and LMS announcements."""
-    reason: str = Field(description="One sentence explaining why you are extracting tasks now.")
-
-
-class check_duplicates(BaseModel):
-    """Detects tasks from email and LMS that describe the same deliverable and merges them."""
-    reason: str = Field(description="One sentence explaining why you are checking duplicates now.")
-
-
-class resolve_conflicts(BaseModel):
-    """Proposes deadline resolutions for tasks with conflicting dates from different sources."""
-    reason: str = Field(description="One sentence explaining why you are resolving conflicts now.")
-
-
-class estimate_effort(BaseModel):
-    """Estimates study hours needed for each extracted task."""
-    reason: str = Field(description="One sentence explaining why you are estimating effort now.")
-
-
-class finish(BaseModel):
-    """Ends the orchestrator loop when all emails are classified, tasks extracted, duplicates merged, conflicts resolved, and effort estimated."""
-    summary: str = Field(description="One sentence summarizing all processing completed.")
-
-
-ORCHESTRATOR_TOOL_SCHEMAS = [
-    classify_emails,
-    extract_tasks,
-    check_duplicates,
-    resolve_conflicts,
-    estimate_effort,
-    finish,
-]
+ORCHESTRATOR_TOOL_SCHEMAS = [entry.args_schema for entry in TOOL_REGISTRY.values()]
 
 
 # ─── 2. Workspace Status Generator ───────────────────────────────────────────
@@ -140,20 +103,20 @@ def orchestrator_llm(state: dict) -> dict:
 
     if has_real_key:
         try:
+            #Attaches the menu, so the LLM can reply with a tool call
             llm = _get_orch_llm().bind_tools(ORCHESTRATOR_TOOL_SCHEMAS)
             # Include system message, history of conversation, and current workspace status
             convo = [SystemMessage(content=system_prompt)]
             convo.extend([m for m in messages if isinstance(m, (AIMessage, ToolMessage, HumanMessage))])
+            #Attaches the menu, so the LLM can reply with a tool call
             convo.append(HumanMessage(content=status_text))
+            #Adds the current counts, from generate_workspace_status
 
             response: AIMessage = llm.invoke(convo)
             if response.tool_calls:
                 chosen_call = response.tool_calls[0]
-            # FIX: a plain-text reply (no tool call) is NOT treated as "finish" anymore.
-            # Before, the LLM chatting after extract_tasks ended the loop early, so
-            # check_duplicates / resolve_conflicts / estimate_effort never ran.
-            # Now chosen_call stays None → the deterministic fallback below picks the
-            # next unfinished step (and only picks "finish" when everything is done).
+            #Takes the chosen tool, e.g. {"name": "extract_tasks", "args": {"reason": "..."}}
+
         except Exception as exc:
             has_real_key = False
 
@@ -283,128 +246,63 @@ def policy_gate(state: dict) -> dict:
 # ─── 5. Dispatch Node ────────────────────────────────────────────────────────
 
 def dispatch(state: dict) -> dict:
-    """Dispatch node: runs the tool from registry, writes to state, returns summary."""
-    pending_call = state.get("pending_tool_call", {})
+    """Dispatch node: runs the tool from registry, writes to state, returns summary.
+
+    Step 7: generic dispatch. All tool-specific code lives in the runners in
+    agent/tools/registry.py, so this node never needs editing when a tool is added.
+    """
+    # ── 1. Read the pending call chosen by orchestrator_llm
+    pending_call = state.get("pending_tool_call", {}) or {}
     tool_name = pending_call.get("name", "")
     tool_args = pending_call.get("args", {})
     call_id = pending_call.get("id", "call_dispatch")
 
-    # Update call count and signature
-    state["tool_calls_made"] = state.get("tool_calls_made", 0) + 1
-    state["last_tool_signature"] = hash_tool_call(tool_name, tool_args)
+    # Every dispatch attempt counts toward the budget and the loop detector
+    updates: Dict[str, Any] = {
+        "tool_calls_made": state.get("tool_calls_made", 0) + 1,
+        "last_tool_signature": hash_tool_call(tool_name, tool_args),
+    }
 
-    messages = list(state.get("messages", []))
-    warnings = list(state.get("warnings", []))
-    # FIX 2: remember starting lengths so we can return ONLY the new items at the end.
-    # (Tools below append into `warnings` directly, so we slice instead of starting empty.)
-    start_msgs, start_warns = len(messages), len(warnings)
+    # ── 2. Look up the tool's card in the registry
+    entry = TOOL_REGISTRY.get(tool_name)
+    if entry is None or entry.run is None:
+        # Defensive: policy_gate should already have blocked unknown tools
+        err = f"Error: tool '{tool_name}' is not registered or has no runner."
+        updates["messages"] = [ToolMessage(content=err, tool_call_id=call_id)]
+        updates["warnings"] = [f"[Dispatch] {err}"]
+        return updates
 
-    if tool_name == "finish":
-        summary = tool_args.get("summary", "Orchestrator finished processing data.")
-        state["orchestrator_done"] = True
-        tool_msg = ToolMessage(content=summary, tool_call_id=call_id)
-        messages.append(tool_msg)
-        messages.append(f"[Orchestrator] Finished: {summary}")
+    # ── 3. Run it: this one line replaces the old if/elif chain.
+    # new_warnings starts EMPTY, so whatever the tool appends is new by definition
+    # (reducer rule: return only new warnings).
+    new_warnings: List[str] = []
+    result = entry.run(state, new_warnings)
 
-    elif tool_name == "classify_emails":
-        tool_entry = get_tool("classify_emails")
-        raw_emails = state.get("raw_emails", [])
-        verdicts = tool_entry.fn(raw_emails)
-        state["email_verdicts"] = verdicts
+    # ── 4. Merge the tool's state updates
+    updates.update(result.updates)
 
-        academic_count = sum(1 for v in verdicts.values() if v.is_academic)
-        non_academic_count = len(verdicts) - academic_count
-        summary = f"Classified {len(verdicts)} emails: {academic_count} academic, {non_academic_count} non-academic."
+    # ── 5. Report back to the LLM (ToolMessage) + a readable log line
+    label = "Finished" if tool_name == "finish" else "ToolResult"
+    updates["messages"] = [
+        ToolMessage(content=result.summary, tool_call_id=call_id),
+        f"[Orchestrator] {label}: {result.summary}",
+    ]
+    updates["warnings"] = new_warnings
 
-        tool_msg = ToolMessage(content=summary, tool_call_id=call_id)
-        messages.append(tool_msg)
-        messages.append(f"[Orchestrator] ToolResult: {summary}")
+    # ── 6. Legacy sync: keep extracted_tasks (dicts) in step with tasks for the old planner.
+    # Only needed when this tool actually changed the task list.
+    if "tasks" in result.updates:
+        extracted_dicts = []
+        for t in result.updates["tasks"]:
+            if hasattr(t, "model_dump"):
+                d = t.model_dump()
+                if d.get("deadline"):
+                    d["deadline"] = str(d["deadline"])  # legacy planner expects a string
+                extracted_dicts.append(d)
+            elif isinstance(t, dict):
+                extracted_dicts.append(t)
+        updates["extracted_tasks"] = extracted_dicts
 
-    elif tool_name == "extract_tasks":
-        tool_entry = get_tool("extract_tasks")
-        raw_emails = state.get("raw_emails", [])
-        verdicts = state.get("email_verdicts", {})
-        academic_emails = [
-            e for e in raw_emails
-            if verdicts.get(e.id, EmailVerdict(email_id=e.id, is_academic=True, reason="")).is_academic
-        ]
-        raw_lms = state.get("raw_lms", [])
-
-        tasks_email = tool_entry.fn(academic_emails, source_kind="email")
-        tasks_lms = tool_entry.fn(raw_lms, source_kind="lms")
-        all_tasks = list(state.get("tasks", [])) + tasks_email + tasks_lms
-        state["tasks"] = all_tasks
-
-        summary = f"Extracted {len(tasks_email + tasks_lms)} tasks ({len(tasks_email)} from emails, {len(tasks_lms)} from LMS)."
-        tool_msg = ToolMessage(content=summary, tool_call_id=call_id)
-        messages.append(tool_msg)
-        messages.append(f"[Orchestrator] ToolResult: {summary}")
-
-    elif tool_name == "check_duplicates":
-        tool_entry = get_tool("check_duplicates")
-        tasks = state.get("tasks", [])
-        deduped_tasks, groups = tool_entry.fn(tasks, warnings)
-        state["tasks"] = deduped_tasks
-        state["duplicate_groups"] = groups
-        state["dedup_done"] = True
-
-        summary = f"Checked duplicates: merged {len(groups)} group(s), {len(deduped_tasks)} unique task(s) remaining."
-        tool_msg = ToolMessage(content=summary, tool_call_id=call_id)
-        messages.append(tool_msg)
-        messages.append(f"[Orchestrator] ToolResult: {summary}")
-
-    elif tool_name == "resolve_conflicts":
-        tool_entry = get_tool("resolve_conflicts")
-        tasks = state.get("tasks", [])
-        updated_tasks, conflicts = tool_entry.fn(tasks, warnings)
-        state["tasks"] = updated_tasks
-        state["conflicts"] = conflicts
-        state["conflicts_done"] = True
-
-        summary = f"Resolved conflicts: proposed deadlines for {len(conflicts)} conflict(s)."
-        tool_msg = ToolMessage(content=summary, tool_call_id=call_id)
-        messages.append(tool_msg)
-        messages.append(f"[Orchestrator] ToolResult: {summary}")
-
-    elif tool_name == "estimate_effort":
-        tool_entry = get_tool("estimate_effort")
-        tasks = state.get("tasks", [])
-        updated_tasks = tool_entry.fn(tasks, warnings)
-        state["tasks"] = updated_tasks
-
-        filled = sum(
-            1 for t in updated_tasks
-            if (t.effort_hours if hasattr(t, "effort_hours") else t.get("effort_hours")) is not None
-        )
-        summary = f"Estimated effort: {filled}/{len(updated_tasks)} task(s) have effort hours assigned."
-        tool_msg = ToolMessage(content=summary, tool_call_id=call_id)
-        messages.append(tool_msg)
-        messages.append(f"[Orchestrator] ToolResult: {summary}")
-
-    # Synchronize tasks with extracted_tasks for downstream planner compatibility
-    tasks = state.get("tasks", [])
-    extracted_dicts = []
-    for t in tasks:
-        if hasattr(t, "model_dump"):
-            d = t.model_dump()
-            # Ensure deadline is string for legacy planner
-            if d.get("deadline"):
-                d["deadline"] = str(d["deadline"])
-            extracted_dicts.append(d)
-        elif isinstance(t, dict):
-            extracted_dicts.append(t)
-    state["extracted_tasks"] = extracted_dicts
-
-    # FIX 2: return a partial update — plain keys this node may have written,
-    # plus only the NEW messages/warnings (reducer fields must not be re-sent whole).
-    written_keys = (
-        "tool_calls_made", "last_tool_signature", "orchestrator_done",
-        "email_verdicts", "tasks", "duplicate_groups", "dedup_done",
-        "conflicts", "conflicts_done", "extracted_tasks",
-    )
-    updates: Dict[str, Any] = {k: state[k] for k in written_keys if k in state}
-    updates["messages"] = messages[start_msgs:]
-    updates["warnings"] = warnings[start_warns:]
     return updates
 
 

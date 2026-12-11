@@ -15,17 +15,10 @@ import hashlib
 import json
 from typing import Literal, Tuple, Any, Dict
 import config
+from ..tools.registry import TOOL_REGISTRY
 
-ALLOWED_TOOLS = {
-    "classify_emails",
-    "extract_tasks",
-    "check_duplicates",
-    "resolve_conflicts",
-    "estimate_effort",
-    "read_document",
-    "finish",
-}
 
+ALLOWED_TOOLS = set(TOOL_REGISTRY)      # set(dict) gives the set of KEYS
 
 def hash_tool_call(tool_name: str, tool_args: Dict[str, Any]) -> str:
     """Create a deterministic hash signature of a tool call."""
@@ -62,8 +55,9 @@ def check_tool_policy(
     if current_sig == last_tool_signature and tool_name != "finish":
         return "blocked", f"Loop detected: identical tool call to '{tool_name}' with the same arguments was just executed"
 
-    # Rule 4: Prerequisites check
-    if tool_name in ("check_duplicates", "resolve_conflicts", "estimate_effort") and tasks_count == 0:
+    # Rule 4: Prerequisites check (read from the tool's registry card, not hard-coded)
+    entry = TOOL_REGISTRY[tool_name]          # safe: Rule 1 already confirmed the name exists
+    if "tasks" in entry.prerequisites and tasks_count == 0:
         return "blocked", f"Prerequisite failed: cannot run '{tool_name}' when 0 tasks have been extracted"
 
     return "allowed", "Tool call conforms to safety policy"

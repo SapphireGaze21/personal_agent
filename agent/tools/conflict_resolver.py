@@ -5,8 +5,9 @@ Milestone: M2 stub / M4 full implementation
 
 Proposes a deadline based on deterministic heuristics:
 1. Most recent source_time wins.
-2. If no timestamps, email beats LMS.
-3. Otherwise, first claim.
+2. Otherwise, first claim.
+(The old "email beats LMS" rule was dropped on 2026-11-25: source kind alone
+is not a reliable signal, and a human confirms every proposal anyway.)
 
 The resolver only PROPOSES (status="pending"); a human confirms later.
 No LLM or network calls needed.
@@ -24,8 +25,7 @@ def _pick_by_heuristic(claims: List[DeadlineClaim]) -> Tuple[DeadlineClaim, str]
 
     Priority order:
     1. Most recent source_time wins (later announcement overrides earlier).
-    2. Email beats automated LMS entry.
-    3. None of the above → return first claim.
+    2. No timestamps → return first claim (the human confirms in confirm_conflicts).
     """
     # Filter claims that have a known source_time
     timed = [c for c in claims if c.source_time is not None]
@@ -33,10 +33,6 @@ def _pick_by_heuristic(claims: List[DeadlineClaim]) -> Tuple[DeadlineClaim, str]
         best = max(timed, key=lambda c: c.source_time)
         time_str = best.source_time.date().isoformat() if hasattr(best.source_time, "date") else str(best.source_time)
         return best, f"Latest source_time ({time_str}) from {best.source.kind}"
-    # Email over LMS
-    # email_claims = [c for c in claims if c.source.kind == "email"]
-    # if email_claims:
-    #     return email_claims[0], "Email source preferred over LMS (no timestamps available)"
     # Default to first claim
     return claims[0], "No heuristic applicable, using first claim"
 

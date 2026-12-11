@@ -112,14 +112,16 @@ class TestConflictResolver(unittest.TestCase):
     def _make_claim(self, date_val: date, source_kind: str, source_id: str, source_time=None) -> DeadlineClaim:
         return DeadlineClaim(value=date_val, source=SourceRef(kind=source_kind, id=source_id), source_time=source_time)
 
-    def test_heuristic_prefers_email_over_lms(self):
+    def test_heuristic_no_timestamps_uses_first_claim(self):
+        # "Email beats LMS" was dropped: with no timestamps, source kind doesn't matter
         claims = [
             self._make_claim(date(2026, 10, 18), "lms", "lms1"),
             self._make_claim(date(2026, 10, 20), "email", "e1"),
         ]
         chosen, reason = _pick_by_heuristic(claims)
-        self.assertEqual(chosen.source.kind, "email")
-        self.assertEqual(str(chosen.value), "2026-10-20")
+        self.assertEqual(chosen.source.kind, "lms")
+        self.assertEqual(str(chosen.value), "2026-10-18")
+        self.assertIn("first claim", reason)
 
     def test_heuristic_prefers_later_source_time(self):
         from datetime import datetime, timezone
@@ -180,7 +182,7 @@ class TestConflictResolver(unittest.TestCase):
         self.assertEqual(records[0].proposed, "2026-10-25")
         self.assertEqual(task.deadline, date(2026, 10, 25))
 
-    def test_email_beats_lms_when_no_timestamps(self):
+    def test_first_claim_proposed_when_no_timestamps(self):
         task = Task(
             task_id="t2",
             title="SE Assignment",
@@ -193,8 +195,8 @@ class TestConflictResolver(unittest.TestCase):
         )
         tasks, records = resolve_conflicts([task], [])
         self.assertEqual(len(records), 1)
-        self.assertEqual(records[0].proposed, "2026-10-22")
-        self.assertEqual(task.deadline, date(2026, 10, 22))
+        self.assertEqual(records[0].proposed, "2026-10-18")
+        self.assertEqual(task.deadline, date(2026, 10, 18))
 
     def test_record_created_with_status_pending(self):
         task = Task(
@@ -211,7 +213,7 @@ class TestConflictResolver(unittest.TestCase):
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0].status, "pending")
         self.assertIsNone(records[0].final)
-        self.assertEqual(records[0].proposed, "2026-10-14")
+        self.assertEqual(records[0].proposed, "2026-10-12")   # first claim (no timestamps)
         self.assertEqual(len(records[0].claims), 2)
 
     def test_no_conflict_when_claims_agree(self):

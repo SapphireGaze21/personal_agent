@@ -1,6 +1,9 @@
 # Environment and secrets
 .env
+.env.*
+!.env.example
 secrets/
+credentials.json
 *.token.json
 
 # Python
@@ -8,10 +11,16 @@ __pycache__/
 *.pyc
 *.pyo
 .venv/
+venv/
+.pytest_cache/
 
-# State (runtime data)
-state/traces/*.jsonl
-state/exceptions.json
+# Runtime state and personal documents
+/state/*
+!/state/traces/
+/state/traces/*
+!/state/traces/.gitkeep
+/inbox/*
+!/inbox/.gitkeep
 
 # OS
 .DS_Store
@@ -19,6 +28,10 @@ state/exceptions.json
 # IDE
 .vscode/
 .idea/
+
+# Personal assistant configuration
+/CLAUDE.md
+/.claude/settings.local.json
 
 # Chroma DB
 rag/chroma_db/
