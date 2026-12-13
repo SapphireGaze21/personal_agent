@@ -7,27 +7,18 @@ Milestone: M2 (Router + Orchestrator Skeleton)
 from __future__ import annotations
 import os
 from typing import List, Dict
-from langchain_groq import ChatGroq
 from langchain_core.messages import HumanMessage
 from pydantic import BaseModel, Field
 
 import config
-from ..models import RawEmail, EmailVerdict
+from ..llm import traced_llm_call
+from ..trace import emit_event
+from ..models import ContextManifest, RawEmail, EmailVerdict
 from ..safety.guard import scan_for_injection, wrap_untrusted
 
 
 class EmailBatchResult(BaseModel):
     verdicts: List[EmailVerdict] = Field(default_factory=list)
-
-
-def _get_tool_llm() -> ChatGroq:
-    api_key = config.GROQ_API_KEY or os.getenv("GROQ_API_KEY", "")
-    return ChatGroq(
-        model=config.TOOL_MODEL,
-        temperature=0.0,
-        max_tokens=1024,
-        groq_api_key=api_key or "mock_key",
-    )
 
 
 def classify_emails(
@@ -48,6 +39,8 @@ def classify_emails(
 
     api_key = config.GROQ_API_KEY or os.getenv("GROQ_API_KEY", "")
     if not api_key:
+        emit_event("fallback", "email_classifier", "Default to academic without a model key",
+                   {"item_count": len(emails)}, status="fallback")
         # Fallback: mark all as academic if no key (safe default for dev)
         return {
             email.id: EmailVerdict(
@@ -59,16 +52,17 @@ def classify_emails(
         }
 
     results: Dict[str, EmailVerdict] = {}
-    llm = _get_tool_llm()
-    structured_llm = llm.with_structured_output(EmailBatchResult)
 
     for i in range(0, len(emails), batch_size):
         batch = emails[i : i + batch_size]
 
         # Wrap each email body as untrusted to prevent prompt injection
         email_blocks = []
+        flagged_ids = []
         for email in batch:
-            _, hits = scan_for_injection(email.body)
+            flagged, _ = scan_for_injection(f"{email.subject}\n{email.body}")
+            if flagged:
+                flagged_ids.append(email.id)
             safe_body = wrap_untrusted(email.body, kind="email", item_id=email.id)
             email_blocks.append(
                 f"[ID: {email.id}]\nSubject: {email.subject}\nFrom: {email.sender}\n{safe_body}"
@@ -87,10 +81,15 @@ def classify_emails(
         )
 
         try:
-            result: EmailBatchResult = structured_llm.invoke([HumanMessage(content=prompt)])
+            result = traced_llm_call(
+                "email_classifier", "email_classifier", [HumanMessage(content=prompt)],
+                EmailBatchResult,
+                ContextManifest(emails=[email.id for email in batch], untrusted_ids=flagged_ids),
+            )
             for verdict in result.verdicts:
                 results[verdict.email_id] = verdict
         except Exception as exc:
+            emit_event("fallback", "email_classifier", "Default failed batch to academic", {"reason": type(exc).__name__}, status="fallback")
             # If the batch fails, default each email to academic with a warning
             for email in batch:
                 results[email.id] = EmailVerdict(
@@ -109,4 +108,3 @@ def classify_emails(
             )
 
     return results
-

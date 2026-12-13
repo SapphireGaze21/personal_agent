@@ -12,29 +12,15 @@ The node:
 
 from __future__ import annotations
 import os
-from typing import Any
-from langchain_groq import ChatGroq
-from langchain_core.prompts import PromptTemplate
 from langchain_core.messages import HumanMessage
-from pydantic import ValidationError
 
 import config
+from ..llm import traced_llm_call
 from ..models import RouterDecision
+from ..trace import emit_event, trace_text, traced_node
 
 
-def _get_router_llm() -> ChatGroq:
-    """Instantiate the small LLM for routing."""
-    api_key = config.GROQ_API_KEY or os.getenv("GROQ_API_KEY", "")
-    return ChatGroq(
-        model=config.ROUTER_MODEL,
-        temperature=0.0,
-        max_tokens=256,
-        groq_api_key=api_key or "mock_key_if_none",
-        request_timeout=3.0,
-        max_retries=0,
-    )
-
-
+@traced_node("router")
 def router(state: dict) -> dict:
     """LangGraph node function.
 
@@ -51,6 +37,7 @@ def router(state: dict) -> dict:
     # If no real API key is configured, fallback deterministically
     api_key = config.GROQ_API_KEY or os.getenv("GROQ_API_KEY", "")
     if not api_key:
+        emit_event("fallback", "router", "Use keyword routing", {"reason": "missing_api_key"}, status="fallback")
         lower = user_input.lower()
         if any(w in lower for w in ["plan", "due", "schedule", "study"]):
             state["route"] = "plan"
@@ -67,7 +54,6 @@ def router(state: dict) -> dict:
         return _router_updates(state)  # FIX 2: partial update
 
     try:
-        llm = _get_router_llm()
         prompt = (
             "Classify the student's message.\n"
             "- plan: wants to see what is due, or wants a study plan or schedule.\n"
@@ -76,8 +62,7 @@ def router(state: dict) -> dict:
             "Return route, confidence (0 to 1) and a one-line reason.\n\n"
             f"Student message: {user_input}"
         )
-        structured_llm = llm.with_structured_output(RouterDecision)
-        decision: RouterDecision = structured_llm.invoke([HumanMessage(content=prompt)])
+        decision = traced_llm_call("router", "router", [HumanMessage(content=prompt)], RouterDecision)
 
         min_conf = config.ROUTER_MIN_CONFIDENCE
         route = decision.route if decision.confidence >= min_conf else "unclear"
@@ -86,6 +71,7 @@ def router(state: dict) -> dict:
         state["route_confidence"] = decision.confidence
         state["router_reason"] = decision.reason
     except Exception as exc:
+        emit_event("fallback", "router", "Use keyword routing", {"reason": type(exc).__name__}, status="fallback")
         # Fallback to keyword matching on network/offline/rate limit/validation error
         lower = user_input.lower()
         if any(w in lower for w in ["plan", "due", "schedule", "study"]):
@@ -107,4 +93,8 @@ def router(state: dict) -> dict:
 def _router_updates(state: dict) -> dict:
     """FIX 2: return only the 3 routing keys (partial update), not the whole state,
     so reducer fields like warnings/trace aren't re-appended."""
+    emit_event("route_decision", "router", f"Route to {state['route']}", {
+        "route": state["route"], "confidence": state["route_confidence"],
+        "reason": trace_text(state["router_reason"]), "threshold": config.ROUTER_MIN_CONFIDENCE,
+    })
     return {k: state[k] for k in ("route", "route_confidence", "router_reason")}

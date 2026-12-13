@@ -11,10 +11,11 @@ This is a deliberate safety choice: the agent never modifies real calendar event
 """
 
 from __future__ import annotations
-import os
 import json
 from pathlib import Path
 from typing import List, Dict, Optional
+
+from ..trace import emit_event, event_span, fingerprint
 
 # Default path to state/exceptions.json
 DEFAULT_EXCEPTIONS_PATH = (
@@ -31,24 +32,34 @@ def get_exceptions_path(override_path: Optional[str | Path] = None) -> Path:
 def load_exceptions(file_path: Optional[str | Path] = None) -> List[Dict]:
     """Return the list of exception dicts, or an empty list if file is missing/empty."""
     path = get_exceptions_path(file_path)
-    if not path.exists():
-        return []
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            content = f.read().strip()
-            if not content:
-                return []
-            return json.loads(content)
-    except (json.JSONDecodeError, OSError):
-        return []
+    with event_span("memory_read", "exceptions_store", "Read calendar exceptions", {
+        "store": "exceptions", "operation": "read",
+    }) as detail:
+        try:
+            content = path.read_text(encoding="utf-8").strip() if path.exists() else ""
+            exceptions = json.loads(content) if content else []
+        except (json.JSONDecodeError, OSError) as exc:
+            emit_event("failure", "exceptions_store", "Unable to read calendar exceptions", {
+                "class": "source_unavailable", "component": "exceptions_store",
+                "exception_type": type(exc).__name__, "attempt": 1, "max_attempts": 1,
+                "recovered": True, "recovery_action": "use_empty_exceptions",
+            }, status="error")
+            exceptions = []
+        result = fingerprint(exceptions)
+        detail.update(result_count=result["size"], result_hash=result["sha256"])
+        return exceptions
 
 
 def save_exceptions(exceptions: List[Dict], file_path: Optional[str | Path] = None) -> None:
-    """Save the full list of exception dicts to state/exceptions.json."""
+    """Save the full list of exception dicts to disk."""
     path = get_exceptions_path(file_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(exceptions, f, indent=2, ensure_ascii=False)
+    with event_span("memory_write", "exceptions_store", "Save calendar exceptions", {
+        "store": "exceptions", "operation": "write", "result_count": len(exceptions),
+        "result_hash": fingerprint(exceptions)["sha256"],
+    }):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8") as file:
+            json.dump(exceptions, file, indent=2, ensure_ascii=False)
 
 
 def add_exception(

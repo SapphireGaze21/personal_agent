@@ -17,6 +17,7 @@ from __future__ import annotations
 from datetime import date
 from typing import List, Tuple
 
+from ..trace import emit_event
 from ..models import Task, ConflictRecord, DeadlineClaim
 
 
@@ -67,9 +68,17 @@ def resolve_conflicts(
             resolved_date = date.fromisoformat(proposed_str)
             task.deadline = resolved_date
         except ValueError:
+            emit_event("failure", "conflict_resolver", "Invalid proposed deadline", {
+                "class": "schema_validation", "task_id": task.task_id, "attempt": 1,
+                "max_attempts": 1, "recovered": True, "recovery_action": "skip_proposal",
+            }, status="error")
             warnings.append(f"Task '{task.title}': could not parse proposed date '{proposed_str}'")
             continue
 
+        emit_event("conflict_resolution", "conflict_resolver", "Propose deadline", {
+            "task_id": task.task_id, "claims": [claim.model_dump(mode="json") for claim in claims],
+            "proposed": proposed_str, "reason": reason, "outcome": "pending",
+        }, contains_untrusted=task.trust == "low")
         records.append(
             ConflictRecord(
                 task_id=task.task_id,

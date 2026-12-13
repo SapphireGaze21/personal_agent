@@ -9,8 +9,7 @@ that gets merged into the running state.
 """
 
 from __future__ import annotations
-import operator
-from datetime import date
+from datetime import date, datetime
 from typing import TypedDict, Annotated, Literal, List, Dict, Optional
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
@@ -26,6 +25,7 @@ from .models import (
     ConflictRecord,
     Slot,
     ScheduleBlock,
+    PlanningPreferences,
     ValidationResult,
     CommandIntent,
     TraceEvent,
@@ -39,15 +39,6 @@ def _merge_lists(left: list, right: list) -> list:
     if right is None:
         right = []
     return left + right
-
-
-class ScheduleEntry(TypedDict):
-    """A scheduled block of study/work time in the plan."""
-    task_title: str
-    date: str              # YYYY-MM-DD
-    start_time: str        # HH:MM
-    end_time: str          # HH:MM
-    source: str            # traceability — which source this task came from
 
 
 class AgentState(TypedDict, total=False):
@@ -75,18 +66,28 @@ class AgentState(TypedDict, total=False):
     tool_calls_made: int
     last_tool_signature: str
     pending_tool_call: dict 
+    tool_decision_event_id: Optional[str]
+    gate_event_id: Optional[str]
     gate_decision: str               # "allowed" | "blocked" | "budget_exceeded"
     orchestrator_done: bool
     dedup_done: bool
     conflicts_done: bool
-    extracted_tasks: List[dict] #legacy planner input
+    tasks_extracted: bool
+    extracted_tasks: List[dict]  # legacy task-extraction node output
 
     # ─── Planning ───────────────────────────────────────────────
+    planning_at: datetime
+    planning_preferences: PlanningPreferences
     planner_mode: Literal["full", "replan"]
     affected_dates: List[date]
     free_slots: List[Slot]
     schedule: List[ScheduleBlock]
     validation: ValidationResult
+    previous_schedule: List[ScheduleBlock]
+    plan_source: Literal["llm", "greedy"]
+    left_out: List[str]
+    capacity_shortfalls: List[str]
+    overdue_task_ids: List[str]
     retry_count: int
 
     # ─── Command Flow ───────────────────────────────────────────

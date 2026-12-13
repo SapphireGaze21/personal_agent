@@ -1,99 +1,92 @@
-"""
-Output Formatter node — renders the final plan for display.
+"""Render the validated study plan and its source and decision details."""
 
-Formats the schedule, conflicts, and validation results
-into a human-readable output string.
-"""
+from collections import defaultdict
 
-from datetime import datetime
+import config
+
+from agent.calendar.planning import block_seconds, effort_seconds
 from agent.state import AgentState
+from agent.trace import emit_event, trace_text, traced_node
 
 
+@traced_node("output")
 def output_formatter(state: AgentState) -> dict:
-    """
-    Format the final plan output with:
-    - Scheduled time blocks grouped by day
-    - Conflict warnings with resolution details
-    - Validation summary
-    - Command intent (if applicable)
-    """
+    if state.get("route", "plan") != "plan":
+        message = {
+            "unclear": "Would you like a study plan or to change a calendar event?",
+            "command": "Calendar changes are outside this planning run. Ask for a study plan to continue.",
+        }.get(state["route"], "Ask for a study plan to continue.")
+        return {"plan_output": message}
+
+    tasks = {task.task_id: task for task in state.get("tasks", [])}
     schedule = state.get("schedule", [])
-    validation = state.get("validation_result", {})
-    tasks = state.get("extracted_tasks", [])
-    messages = []
+    validation = state.get("validation")
+    valid = validation is not None and validation.valid
+    lines = ["\nACADEMIC WORKFLOW AGENT — GENERATED PLAN"]
+    if valid and schedule:
+        lines.append(f"Schedule ({len(schedule)} blocks, {state.get('plan_source', 'greedy')})")
+        previous_day = None
+        for block in schedule:
+            if block.date != previous_day:
+                lines.append(f"\n{block.date:%A, %d %B %Y}")
+                previous_day = block.date
+            task = tasks.get(block.task_id)
+            title = task.title if task else block.task_id
+            sources = ", ".join(f"{source.kind}:{source.id}" for source in task.sources) if task else ""
+            start = block.start.isoformat() if block.start.second or block.start.microsecond else block.start.strftime("%H:%M")
+            end = block.end.isoformat() if block.end.second or block.end.microsecond else block.end.strftime("%H:%M")
+            lines.append(f"  {start}–{end}  {title}")
+            lines.append(f"    {block.reason}" + (f" [{sources}]" if sources else ""))
+    elif not tasks:
+        lines.append("No academic tasks were extracted from the available sources.")
+    elif valid:
+        lines.append("No study blocks fit the available time.")
+    else:
+        lines.append("No validated schedule is available. Review the validation issues below.")
 
-    lines = []
-    lines.append("")
-    lines.append("=" * 62)
-    lines.append("   ACADEMIC WORKFLOW AGENT — GENERATED PLAN")
-    lines.append("=" * 62)
+    if state.get("conflicts"):
+        lines.append("\nDeadline decisions")
+        for conflict in state["conflicts"]:
+            task = tasks.get(conflict.task_id)
+            date = conflict.final or conflict.proposed
+            lines.append(f"  {task.title if task else conflict.task_id} · {date} ({conflict.status})")
+            lines.append(f"    Proposed {conflict.proposed}. {conflict.reason}")
+    if state.get("duplicate_groups"):
+        lines.append("\nMerged tasks")
+        for group in state["duplicate_groups"]:
+            lines.append(f"  {group.merged_title} · {len(group.task_ids)} tasks. {group.reason}")
 
+    warnings = list(state.get("warnings", []))
+    warnings.extend(f"{name.title()} source unavailable." for name, status in state.get("source_status", {}).items()
+                    if status == "unavailable")
+    warnings.extend(f"Low-confidence source for {task.title}. Review its details." for task in tasks.values()
+                    if task.trust == "low")
+    warnings.extend(f"Deadline already passed for {tasks[task_id].title}." for task_id in state.get("overdue_task_ids", [])
+                    if task_id in tasks)
 
-    # ── Task summary ───────────────────────────────────────────
-    if tasks:
-        lines.append("")
-        lines.append(f"TASKS IDENTIFIED ({len(tasks)}):")
-        lines.append("─" * 42)
-        # FIX: use `or` instead of .get(key, default) — .get only falls back when the key
-        # is MISSING; here keys exist but hold None (e.g. course=None) → crash in f-string/sort.
-        for t in sorted(tasks, key=lambda x: str(x.get("deadline") or "9999")):
-            deadline = t.get("deadline") or "none"
-            effort = t.get("effort_hours") or 0
-            source = t.get("source") or "?"
-            ttype = t.get("task_type") or "?"
-            course = t.get("course") or "?"
-            lines.append(
-                f"  • [{course:>4}] {t.get('title') or '?'}"
-            )
-            lines.append(
-                f"         deadline={deadline}  effort={effort}h  "
-                f"type={ttype}  source={source}"
-            )
+    if valid:
+        scheduled = defaultdict(float)
+        for block in schedule:
+            scheduled[block.task_id] += block_seconds(block)
+        for task_id in state.get("left_out", []):
+            task = tasks.get(task_id)
+            if task is None:
+                continue
+            if task.sources:
+                remaining_hours = max(0, effort_seconds(task) - scheduled[task_id]) / 3600
+                warnings.append(f"Overload for {task.title} · {remaining_hours:.2f}h still to schedule.")
+            else:
+                warnings.append(f"{task.title} has no source references and was left unscheduled.")
 
-    # ── Schedule ───────────────────────────────────────────────
-    if schedule:
-        lines.append("")
-        lines.append(f"SCHEDULE ({len(schedule)} blocks):")
-        lines.append("─" * 42)
-
-        # Group by date
-        sorted_schedule = sorted(schedule, key=lambda e: (e["date"], e["start_time"]))
-        current_date = ""
-
-        for entry in sorted_schedule:
-            if entry["date"] != current_date:
-                current_date = entry["date"]
-                try:
-                    day_name = datetime.strptime(current_date, "%Y-%m-%d").strftime("%A")
-                except ValueError:
-                    day_name = "?"
-                lines.append(f"")
-                lines.append(f"{current_date} ({day_name})")
-
-            lines.append(
-                f"     {entry['start_time']}–{entry['end_time']}  │  "
-                f"{entry['task_title']:40s}  [{entry['source']}]"
-            )
-
-    # ── Validation ─────────────────────────────────────────────
     if validation:
-        valid = validation.get("valid", False)
-        status = "VALID" if valid else "HAS ISSUES"
-        lines.append("")
-        lines.append(f"VALIDATION: {status}")
-        lines.append(
-            f"{validation.get('total_scheduled_blocks', 0)} blocks scheduled "
-            f"for {validation.get('total_tasks', 0)} tasks"
-        )
-        for issue in validation.get("issues", []):
-            lines.append(f"{issue}")
-
-    lines.append("")
-    lines.append("=" * 62)
-    lines.append("")
-
-    plan_output = "\n".join(lines)
-
-    return {
-        "plan_output": plan_output
-    }
+        if not config.VALIDATOR_ENABLED:
+            lines.append("\nValidation is disabled.")
+        else:
+            lines.append("\nValidation passed." if valid else "\nValidation failed.")
+        warnings.extend(f"{issue.code} · {issue.message}" for issue in validation.issues)
+    if warnings:
+        lines.append("\nWarnings")
+        for warning in dict.fromkeys(warnings):
+            lines.append(f"  • {warning}")
+            emit_event("warning", "output", "Warning shown in final plan", {"message": trace_text(warning)})
+    return {"plan_output": "\n".join(lines)}

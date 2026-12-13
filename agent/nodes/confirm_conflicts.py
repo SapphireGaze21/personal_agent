@@ -17,6 +17,7 @@ Reads pending ConflictRecords from state. For each pending conflict:
 """
 
 from __future__ import annotations
+from copy import deepcopy
 from datetime import date
 from typing import Dict, Any, List
 
@@ -24,15 +25,17 @@ from langgraph.types import interrupt
 
 import config
 from ..models import ConflictRecord, Task
+from ..trace import emit_event, traced_node
 
 
+@traced_node("confirm_conflicts")
 def confirm_conflicts(state: dict) -> dict:
     """LangGraph node: confirms pending deadline conflicts with human input.
 
     Input: state containing 'conflicts', 'tasks', and 'warnings'.
     Output: state with updated tasks, conflicts, and warnings.
     """
-    conflicts = state.get("conflicts", [])
+    conflicts = deepcopy(state.get("conflicts", []))
     if not conflicts:
         return {}  # FIX 2: nothing changed → empty partial update (not the whole state)
 
@@ -44,7 +47,7 @@ def confirm_conflicts(state: dict) -> dict:
     if not pending_records:
         return {}  # FIX 2: nothing changed
 
-    tasks = state.get("tasks", [])
+    tasks = deepcopy(state.get("tasks", []))
     task_map: Dict[str, Any] = {}
     for t in tasks:
         tid = t.task_id if hasattr(t, "task_id") else t.get("task_id")
@@ -78,14 +81,18 @@ def confirm_conflicts(state: dict) -> dict:
                 else:
                     task["deadline"] = d_obj
 
+            emit_event("conflict_resolution", "confirm_conflicts", "Auto-accept proposed deadline", {
+                "task_id": tid, "proposed": proposed, "final": proposed, "outcome": "auto_accepted",
+            })
             warnings.append(
                 f"Conflict for task '{task_title}': auto-accepted proposed deadline '{proposed}' (CONFIRM_CONFLICTS=False)"
             )
 
         # FIX 2: partial update — updated tasks/conflicts + only the new warnings
-        return {"tasks": tasks, "conflicts": conflicts, "warnings": warnings}
+        return _confirmed_updates(state, tasks, conflicts, warnings)
 
-    # Human-in-the-loop: ask human for EACH pending conflict
+    # Emit final decisions after all responses so interrupt replay cannot duplicate them.
+    decisions = []
     for rec in pending_records:
         tid = rec.task_id if hasattr(rec, "task_id") else rec.get("task_id")
         proposed = rec.proposed if hasattr(rec, "proposed") else rec.get("proposed")
@@ -172,6 +179,30 @@ def confirm_conflicts(state: dict) -> dict:
             else:
                 task["deadline"] = d_obj
 
-    # FIX 2: partial update — updated tasks/conflicts + only the new warnings
-    return {"tasks": tasks, "conflicts": conflicts, "warnings": warnings}
+        decisions.append({
+            "task_id": tid, "proposed": proposed, "final": final_date,
+            "outcome": new_status if is_accept or resp_str in valid_dates else "invalid_choice",
+        })
 
+    for decision in decisions:
+        emit_event("conflict_resolution", "confirm_conflicts", "Finalize deadline", decision)
+
+    # FIX 2: partial update — updated tasks/conflicts + only the new warnings
+    return _confirmed_updates(state, tasks, conflicts, warnings)
+
+
+
+def _confirmed_updates(state, tasks, conflicts, warnings):
+    updates = {"tasks": tasks, "conflicts": conflicts, "warnings": warnings}
+    if "extracted_tasks" in state:
+        deadlines = {}
+        for record in conflicts:
+            task_id = record.task_id if hasattr(record, "task_id") else record.get("task_id")
+            final = record.final if hasattr(record, "final") else record.get("final")
+            if final:
+                deadlines[task_id] = final
+        updates["extracted_tasks"] = [
+            {**task, "deadline": deadlines.get(task.get("task_id"), task.get("deadline"))}
+            for task in state["extracted_tasks"]
+        ]
+    return updates

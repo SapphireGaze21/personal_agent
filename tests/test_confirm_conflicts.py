@@ -48,6 +48,8 @@ class TestConfirmConflicts(unittest.TestCase):
         state, task, record = self._create_state_with_conflict()
 
         out_state = confirm_conflicts(state)
+        self.assertEqual(record.status, "pending")
+        task, record = out_state["tasks"][0], out_state["conflicts"][0]
 
         mock_interrupt.assert_called_once()
         self.assertEqual(record.status, "confirmed")
@@ -60,6 +62,8 @@ class TestConfirmConflicts(unittest.TestCase):
         state, task, record = self._create_state_with_conflict()
 
         out_state = confirm_conflicts(state)
+        self.assertEqual(record.status, "pending")
+        task, record = out_state["tasks"][0], out_state["conflicts"][0]
 
         mock_interrupt.assert_called_once()
         self.assertEqual(record.status, "overridden")
@@ -72,6 +76,8 @@ class TestConfirmConflicts(unittest.TestCase):
         state, task, record = self._create_state_with_conflict()
 
         out_state = confirm_conflicts(state)
+        self.assertEqual(record.status, "pending")
+        task, record = out_state["tasks"][0], out_state["conflicts"][0]
 
         mock_interrupt.assert_called_once()
         # Kept proposed date
@@ -88,6 +94,8 @@ class TestConfirmConflicts(unittest.TestCase):
         state, task, record = self._create_state_with_conflict()
 
         out_state = confirm_conflicts(state)
+        self.assertEqual(record.status, "pending")
+        task, record = out_state["tasks"][0], out_state["conflicts"][0]
 
         mock_interrupt.assert_not_called()
         self.assertEqual(record.status, "auto_accepted")

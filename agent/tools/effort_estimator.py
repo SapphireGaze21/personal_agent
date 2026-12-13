@@ -10,14 +10,14 @@ Three modes controlled by EFFORT_MODE in .env:
 """
 
 from __future__ import annotations
-import os
 from typing import List, Optional
-from langchain_groq import ChatGroq
 from langchain_core.messages import HumanMessage
 from pydantic import BaseModel
 
 import config
-from ..models import Task
+from ..llm import traced_llm_call
+from ..trace import emit_event, trace_text
+from ..models import ContextManifest, Task
 
 
 class EffortEstimate(BaseModel):
@@ -30,17 +30,7 @@ EFFORT_HOURS_MIN = 0.5
 EFFORT_HOURS_MAX = 10.0
 
 
-def _get_tool_llm() -> ChatGroq:
-    api_key = config.GROQ_API_KEY
-    return ChatGroq(
-        model=config.TOOL_MODEL,
-        temperature=0.0,
-        max_tokens=512,
-        groq_api_key=api_key ,#insert key
-    )
-
-
-def _zero_shot_estimate(task: Task, llm: ChatGroq) -> Optional[EffortEstimate]:
+def _zero_shot_estimate(task: Task) -> Optional[EffortEstimate]:
     """Estimate effort using the LLM with zero additional context."""
     prompt = (
         "Estimate how many hours this academic task will take to complete.\n"
@@ -52,23 +42,30 @@ def _zero_shot_estimate(task: Task, llm: ChatGroq) -> Optional[EffortEstimate]:
         f"Return effort_hours (float, between {EFFORT_HOURS_MIN} and {EFFORT_HOURS_MAX}), "
         f"a one-sentence reason, and confidence (0 to 1)."
     )
-    # with_structured_output forces the LLM's answer into the EffortEstimate shape,
-    # so we get a Python object back instead of free text we would have to parse.
-    structured_llm = llm.with_structured_output(EffortEstimate)
     try:
-        return structured_llm.invoke([HumanMessage(content=prompt)])
+        return traced_llm_call(
+            "effort_estimator", "effort_estimator", [HumanMessage(content=prompt)],
+            EffortEstimate, ContextManifest(
+                tasks=[task.task_id], untrusted_ids=[task.task_id] if task.trust == "low" else [],
+            ),
+        )
     except Exception:
-        # Any API or parsing failure becomes None. The caller treats None as "no estimate".
+        emit_event("fallback", "effort_estimator", "Leave effort unestimated", {
+            "task_id": task.task_id,
+        }, status="fallback")
         return None
 
 
-def _rag_llm_estimate(task: Task, llm: ChatGroq) -> Optional[EffortEstimate]:
+def _rag_llm_estimate(task: Task) -> Optional[EffortEstimate]:
     """Estimate effort using RAG over past tasks (Milestone M7).
 
     Until M7 is implemented, falls back to zero_shot.
     """
     # TODO (M7): Retrieve similar past tasks from Chroma and include in the prompt.
-    return _zero_shot_estimate(task, llm)
+    emit_event("fallback", "effort_estimator", "Use zero-shot effort estimation", {
+        "task_id": task.task_id, "requested_mode": "rag_llm",
+    }, status="fallback")
+    return _zero_shot_estimate(task)
 
 
 def _knn_estimate(task: Task) -> Optional[EffortEstimate]:
@@ -122,13 +119,12 @@ def estimate_effort(
             if not api_key:
                 warnings.append(f"No API key — skipping effort estimation for '{task.title}'")
                 continue
-            llm = _get_tool_llm()
             if mode_for_task in ("zero_shot", "rag_llm"):
                 # Conditional expression: picks one of two functions in one line
                 estimate = (
-                    _rag_llm_estimate(task, llm)
+                    _rag_llm_estimate(task)
                     if mode_for_task == "rag_llm"
-                    else _zero_shot_estimate(task, llm)
+                    else _zero_shot_estimate(task)
                 )
 
         if estimate is None:
@@ -152,5 +148,10 @@ def estimate_effort(
         task.effort_hours = estimate.effort_hours
         task.effort_reason = estimate.reason
         task.effort_confidence = estimate.confidence
+        emit_event("effort_estimate", "effort_estimator", "Estimate task effort", {
+            "task_id": task.task_id, "mode": mode_for_task,
+            "hours": estimate.effort_hours, "confidence": estimate.confidence,
+            "reason": trace_text(estimate.reason),
+        }, contains_untrusted=task.trust == "low")
 
     return tasks

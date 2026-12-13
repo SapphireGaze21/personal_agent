@@ -5,7 +5,9 @@ Phase 1: LLM-based extraction with Pydantic structured output.
 
 from pydantic import BaseModel, Field
 from agent.state import AgentState, Task
-from agent.llm import get_llm
+from agent.llm import traced_llm_call
+from agent.models import ContextManifest
+from agent.trace import emit_event, traced_node
 
 class ExtractedTask(BaseModel):
     title: str = Field(description="Title of the assignment, exam, lab, quiz, etc.")
@@ -22,8 +24,6 @@ class LMSAnalysis(BaseModel):
     tasks: list[ExtractedTask] = Field(description="List of tasks extracted from the LMS announcement.")
 
 def _extract_from_emails_llm(raw_emails: list[dict]) -> tuple[list[Task], int]:
-    llm = get_llm()
-    structured_llm = llm.with_structured_output(EmailAnalysis)
     
     tasks = []
     filtered = 0
@@ -34,7 +34,11 @@ def _extract_from_emails_llm(raw_emails: list[dict]) -> tuple[list[Task], int]:
         
         prompt = f"Analyze this email and extract academic tasks if any.\nSubject: {subject}\nBody: {body}"
         try:
-            analysis = structured_llm.invoke(prompt)
+            ids = [str(email["id"])] if email.get("id") else []
+            analysis = traced_llm_call(
+                "task_extractor", "legacy_emails", prompt, EmailAnalysis,
+                ContextManifest(emails=ids, untrusted_ids=ids),
+            )
             if not analysis.is_academic:
                 filtered += 1
             else:
@@ -51,14 +55,12 @@ def _extract_from_emails_llm(raw_emails: list[dict]) -> tuple[list[Task], int]:
                     tasks.append(task)
         except Exception as e:
             # Fallback on LLM failure
-            print(f"Error calling LLM on email: {e}")
+            emit_event("warning", "task_extractor", "Skipped legacy email extraction", {"exception_type": type(e).__name__})
             filtered += 1
             
     return tasks, filtered
 
 def _extract_from_lms_llm(raw_lms: list[dict]) -> list[Task]:
-    llm = get_llm()
-    structured_llm = llm.with_structured_output(LMSAnalysis)
     
     tasks = []
     for item in raw_lms:
@@ -69,7 +71,11 @@ def _extract_from_lms_llm(raw_lms: list[dict]) -> list[Task]:
         
         prompt = f"Extract the academic task from this LMS announcement.\nTitle: {title}\nDetails: {details}\nDeadline: {deadline}\nEffort: {effort}"
         try:
-            analysis = structured_llm.invoke(prompt)
+            ids = [str(item["id"])] if item.get("id") else []
+            analysis = traced_llm_call(
+                "task_extractor", "legacy_lms_items", prompt, LMSAnalysis,
+                ContextManifest(lms_items=ids, untrusted_ids=ids),
+            )
             for t in analysis.tasks:
                 task: Task = {
                     "title": t.title,
@@ -82,10 +88,11 @@ def _extract_from_lms_llm(raw_lms: list[dict]) -> list[Task]:
                 }
                 tasks.append(task)
         except Exception as e:
-            print(f"Error calling LLM on LMS: {e}")
+            emit_event("warning", "task_extractor", "Skipped legacy LMS extraction", {"exception_type": type(e).__name__})
             
     return tasks
 
+@traced_node("task_extractor")
 def task_extractor(state: AgentState) -> dict:
     """
     Convert raw source data into unified Task objects using LLM.

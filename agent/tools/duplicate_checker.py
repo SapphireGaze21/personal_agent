@@ -12,26 +12,18 @@ Conservative merge: threshold >= 0.7, never merge when unsure.
 from __future__ import annotations
 import os
 from typing import Dict, List, Set, Tuple
-from langchain_groq import ChatGroq
 from langchain_core.messages import HumanMessage
 
 import config
-from ..models import Task, DuplicateGroup, DuplicateResult
+from ..llm import traced_llm_call
+from ..trace import emit_event
+from ..models import ContextManifest, Task, DuplicateGroup, DuplicateResult
 
 MERGE_CONFIDENCE = 0.7
 
 
 def _api_key() -> str:
     return config.GROQ_API_KEY or os.getenv("GROQ_API_KEY", "")
-
-
-def _get_dedup_llm() -> ChatGroq:
-    return ChatGroq(
-        model=config.DEDUP_MODEL,
-        temperature=0.0,
-        max_tokens=2048,
-        groq_api_key=_api_key(),
-    )
 
 
 def _build_prompt(tasks: List[Task]) -> str:
@@ -143,18 +135,19 @@ def check_duplicates(
     # Skip the LLM entirely when: the feature is off, there's nothing to compare
     # (fewer than 2 tasks), or there is no API key.
     if not config.DUPLICATE_CHECK_ENABLED or len(tasks) < 2 or not _api_key():
+        emit_event("dedup_decision", "duplicate_checker", "Skip duplicate comparison", {
+            "task_count": len(tasks), "enabled": config.DUPLICATE_CHECK_ENABLED,
+            "has_api_key": bool(_api_key()),
+        })
         return tasks, []
 
-    # Ask the LLM for a DuplicateResult object instead of raw text.
-    structured_llm = _get_dedup_llm().with_structured_output(DuplicateResult)
-
-    # try:
-    # NOTE: no try/except is active right now, so an API error will crash the run.
-    # The commented block below would catch it and skip dedup instead.
-    result: DuplicateResult = structured_llm.invoke([HumanMessage(content=_build_prompt(tasks))])
-    # except Exception as exc:
-    #     warnings.append(f"Duplicate checker failed ({type(exc).__name__}), skipping dedup")
-    #     return tasks, []
+    result = traced_llm_call(
+        "duplicate_checker", "duplicate_checker", [HumanMessage(content=_build_prompt(tasks))],
+        DuplicateResult, ContextManifest(
+            tasks=[task.task_id for task in tasks],
+            untrusted_ids=[task.task_id for task in tasks if task.trust == "low"],
+        ),
+    )
 
     # Lookup table: task_id -> Task. Makes it fast to find a task by its id.
     task_map = {t.task_id: t for t in tasks}
@@ -185,4 +178,10 @@ def check_duplicates(
     # - everything else is kept as it was.
     # merged.get(id, t) returns the merged version if there is one, otherwise the original t.
     deduplicated = [merged.get(t.task_id, t) for t in tasks if t.task_id not in absorbed]
+    emit_event("dedup_decision", "duplicate_checker", "Check duplicate groups", {
+        "task_ids": [task.task_id for task in tasks],
+        "proposed": [group.task_ids for group in result.groups],
+        "merged": [group.task_ids for group in final_groups],
+        "rejected": len(errors),
+    })
     return deduplicated, final_groups

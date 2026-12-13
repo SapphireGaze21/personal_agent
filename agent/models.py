@@ -10,7 +10,7 @@ Invalid data raises an error at the boundary instead of failing three nodes late
 from __future__ import annotations
 from datetime import date, datetime, time
 from typing import Literal, List, Optional
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 # ─── Raw Input Models (for Data Providers) ───────────────────
@@ -147,12 +147,36 @@ class Slot(BaseModel):
     end: time
 
 
+class PlanningPreferences(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    study_day_start: time
+    study_day_end: time
+    no_study_days: set[Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]] = Field(default_factory=set)
+    max_study_hours_per_day: float = Field(ge=0, le=24)
+
+    @model_validator(mode="after")
+    def check_study_window(self):
+        if (
+            self.study_day_start.tzinfo is not None
+            or self.study_day_end.tzinfo is not None
+            or self.study_day_start >= self.study_day_end
+        ):
+            raise ValueError("Study hours must be local times in an increasing daily window")
+        return self
+
+
 class ScheduleBlock(BaseModel):
     task_id: str                      # checked against Task.task_id
     date: date
     start: time
     end: time
-    reason: str
+    reason: str = Field(min_length=1)
+
+
+class PlanProposal(BaseModel):
+    blocks: List[ScheduleBlock]
+    left_out: List[str]
 
 
 # ─── Validation Result ──────────────────────────────────────
@@ -173,7 +197,7 @@ class ValidationResult(BaseModel):
 
 EventType = Literal[
     "run_start", "run_end", "route_decision", "ingest_source", "guard_scan",
-    "node_span", "llm_call", "llm_decision", "gate_decision", "tool_call", "tool_result", "state_update",
+    "span_start", "node_span", "llm_call", "llm_decision", "gate_decision", "tool_call", "tool_result", "state_update",
     "retrieval", "memory_read", "memory_write", "mcp_call",
     "dedup_decision", "conflict_resolution", "effort_estimate",
     "plan_proposed", "validation", "retry", "fallback",
@@ -189,7 +213,7 @@ class TraceEvent(BaseModel):
     ts: datetime                      # timezone-aware
     node: str                         # graph node or tool name
     event_type: EventType
-    status: Literal["ok", "error", "blocked", "fallback", "declined"] = "ok"
+    status: Literal["ok", "error", "blocked", "fallback", "declined", "paused"] = "ok"
     parent_event_id: Optional[str] = None
     duration_ms: Optional[int] = None
     summary: str

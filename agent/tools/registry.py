@@ -83,12 +83,12 @@ def _run_extract_tasks(state: dict, warnings: List[str]) -> ToolResult:
     raw_lms = state.get("raw_lms", [])
 
     # Same tool, called twice: once per source kind
-    tasks_email = extract_tasks(academic_emails, source_kind="email")
-    tasks_lms = extract_tasks(raw_lms, source_kind="lms")
+    tasks_email = extract_tasks(academic_emails, source_kind="email", warnings=warnings)
+    tasks_lms = extract_tasks(raw_lms, source_kind="lms", warnings=warnings)
     all_tasks = list(state.get("tasks", [])) + tasks_email + tasks_lms
 
     summary = f"Extracted {len(tasks_email + tasks_lms)} tasks ({len(tasks_email)} from emails, {len(tasks_lms)} from LMS)."
-    return ToolResult(updates={"tasks": all_tasks}, summary=summary)
+    return ToolResult(updates={"tasks": all_tasks, "tasks_extracted": True}, summary=summary)
 
 
 def _run_check_duplicates(state: dict, warnings: List[str]) -> ToolResult:

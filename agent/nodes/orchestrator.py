@@ -12,15 +12,13 @@ Consists of four parts:
 
 from __future__ import annotations
 import os
-import json
-from typing import Dict, Any, List, Optional
-from pydantic import BaseModel, Field
+from typing import Dict, Any, List
 
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage, ToolMessage
-from langchain_groq import ChatGroq
 
 import config
-from ..models import RawEmail, RawLMSItem, Task, EmailVerdict
+from ..llm import traced_llm_call
+from ..trace import emit_event, event_span, fingerprint, trace_text, traced_node
 from ..safety.policy import check_tool_policy, hash_tool_call
 from ..tools.registry import TOOL_REGISTRY
 
@@ -63,25 +61,11 @@ def generate_workspace_status(state: dict) -> str:
     )
 
 
-def _get_orch_llm() -> ChatGroq:
-    api_key = config.GROQ_API_KEY or os.getenv("GROQ_API_KEY", "")
-    return ChatGroq(
-        model=config.ORCH_MODEL,
-        temperature=0.0,
-        max_tokens=1024,
-        groq_api_key=api_key or "mock_key",
-        request_timeout=3.0,
-        max_retries=0,
-    )
-
-
-# ─── 3. Orchestrator LLM Node ────────────────────────────────────────────────
-
+@traced_node("orchestrator_llm")
 def orchestrator_llm(state: dict) -> dict:
     """Orchestrator node: selects next tool or finish based on workspace status."""
     status_text = generate_workspace_status(state) #current situation
     messages = list(state.get("messages", []))
-    trace_messages: List[str] = []
 
     api_key = config.GROQ_API_KEY or os.getenv("GROQ_API_KEY", "")
     has_real_key = bool(api_key and api_key != "mock_key")
@@ -104,7 +88,6 @@ def orchestrator_llm(state: dict) -> dict:
     if has_real_key:
         try:
             #Attaches the menu, so the LLM can reply with a tool call
-            llm = _get_orch_llm().bind_tools(ORCHESTRATOR_TOOL_SCHEMAS)
             # Include system message, history of conversation, and current workspace status
             convo = [SystemMessage(content=system_prompt)]
             convo.extend([m for m in messages if isinstance(m, (AIMessage, ToolMessage, HumanMessage))])
@@ -112,15 +95,24 @@ def orchestrator_llm(state: dict) -> dict:
             convo.append(HumanMessage(content=status_text))
             #Adds the current counts, from generate_workspace_status
 
-            response: AIMessage = llm.invoke(convo)
+            response = traced_llm_call(
+                "orchestrator", "orchestrator", convo, tools=ORCHESTRATOR_TOOL_SCHEMAS,
+                require_tool_call=True,
+            )
             if response.tool_calls:
                 chosen_call = response.tool_calls[0]
             #Takes the chosen tool, e.g. {"name": "extract_tasks", "args": {"reason": "..."}}
 
         except Exception as exc:
-            has_real_key = False
+            emit_event("fallback", "orchestrator_llm", "Use deterministic tool sequence", {
+                "reason": type(exc).__name__,
+            }, status="fallback")
+    else:
+        emit_event("fallback", "orchestrator_llm", "Use deterministic tool sequence", {
+            "reason": "missing_api_key",
+        }, status="fallback")
 
-    if not has_real_key or chosen_call is None:
+    if chosen_call is None:
         # Deterministic pipeline sequence fallback
         raw_emails = state.get("raw_emails", [])
         verdicts = state.get("email_verdicts", {})
@@ -138,11 +130,17 @@ def orchestrator_llm(state: dict) -> dict:
                 "args": {"reason": f"{len(raw_emails) - len(verdicts)} raw emails need academic filtering."},
                 "id": "call_classify",
             }
-        elif not tasks:
+        elif not tasks and not state.get("tasks_extracted"):
             chosen_call = {
                 "name": "extract_tasks",
                 "args": {"reason": "Extracting tasks from academic emails and LMS announcements."},
                 "id": "call_extract",
+            }
+        elif not tasks:
+            chosen_call = {
+                "name": "finish",
+                "args": {"summary": "No academic tasks were extracted."},
+                "id": "call_finish",
             }
         elif not dup_done:
             chosen_call = {
@@ -172,6 +170,11 @@ def orchestrator_llm(state: dict) -> dict:
     tool_name = chosen_call["name"]
     reason = chosen_call.get("args", {}).get("reason", chosen_call.get("args", {}).get("summary", ""))
 
+    decision_id = emit_event("llm_decision", "orchestrator_llm", f"Choose {tool_name}", {
+        "tool": tool_name, "reason": trace_text(reason),
+        "arguments": {name: trace_text(str(value)) for name, value in chosen_call.get("args", {}).items()},
+        "available_tools": list(TOOL_REGISTRY), "workspace_status": status_text,
+    })
     trace_msg = f"[Orchestrator] Action: {tool_name} | Reason: {reason}"
     ai_msg = AIMessage(
         content=f"Calling {tool_name}: {reason}",
@@ -187,11 +190,13 @@ def orchestrator_llm(state: dict) -> dict:
     return {
         "messages": new_messages,
         "pending_tool_call": chosen_call,
+        "tool_decision_event_id": decision_id,
     }
 
 
 # ─── 4. Policy Gate Node ─────────────────────────────────────────────────────
 
+@traced_node("policy_gate")
 def policy_gate(state: dict) -> dict:
     """Policy Gate node: wraps agent/safety/policy.py to enforce safety rules."""
     pending_call = state.get("pending_tool_call", {})
@@ -214,9 +219,16 @@ def policy_gate(state: dict) -> dict:
         unclassified_emails_count=unclassified_count,
     )
 
+    gate_id = emit_event("gate_decision", "policy_gate", f"Policy: {decision}", {
+        "tool": tool_name, "arguments_hash": hash_tool_call(tool_name, tool_args),
+        "decision": decision, "reason": reason, "calls_used": tool_calls_made,
+        "budget": config.MAX_TOOL_CALLS,
+    }, status="ok" if decision == "allowed" else "blocked",
+        parent_event_id=state.get("tool_decision_event_id"))
+
     # FIX 2: start EMPTY and collect only what this node adds/changes,
     # then return that partial dict (never `return state` — reducers would double lists).
-    updates: Dict[str, Any] = {"gate_decision": decision}
+    updates: Dict[str, Any] = {"gate_decision": decision, "gate_event_id": gate_id}
     new_messages: List[Any] = []
     new_warnings: List[str] = []
 
@@ -245,6 +257,7 @@ def policy_gate(state: dict) -> dict:
 
 # ─── 5. Dispatch Node ────────────────────────────────────────────────────────
 
+@traced_node("dispatch")
 def dispatch(state: dict) -> dict:
     """Dispatch node: runs the tool from registry, writes to state, returns summary.
 
@@ -268,6 +281,10 @@ def dispatch(state: dict) -> dict:
     if entry is None or entry.run is None:
         # Defensive: policy_gate should already have blocked unknown tools
         err = f"Error: tool '{tool_name}' is not registered or has no runner."
+        emit_event("failure", "dispatch", "Tool runner unavailable", {
+            "class": "state_inconsistency", "tool": tool_name, "attempt": 1,
+            "max_attempts": 1, "recovered": True, "recovery_action": "return_tool_error",
+        }, status="error", parent_event_id=state.get("gate_event_id"))
         updates["messages"] = [ToolMessage(content=err, tool_call_id=call_id)]
         updates["warnings"] = [f"[Dispatch] {err}"]
         return updates
@@ -276,7 +293,18 @@ def dispatch(state: dict) -> dict:
     # new_warnings starts EMPTY, so whatever the tool appends is new by definition
     # (reducer rule: return only new warnings).
     new_warnings: List[str] = []
-    result = entry.run(state, new_warnings)
+    call_event = emit_event("tool_call", "dispatch", f"Call {tool_name}", {
+        "tool": tool_name, "call_id": call_id,
+        "arguments": {name: trace_text(str(value)) for name, value in tool_args.items()},
+        "decision_event_id": state.get("tool_decision_event_id"),
+    }, parent_event_id=state.get("gate_event_id"))
+    before = {key: fingerprint(value) for key, value in state.items()} if call_event else {}
+    with event_span("tool_result", "dispatch", f"Run {tool_name}", {
+        "tool": tool_name, "call_id": call_id,
+    }, parent_event_id=call_event, log_failure=False) as result_detail:
+        result = entry.run(state, new_warnings)
+        result_detail["result"] = trace_text(result.summary)
+        result_detail["keys_changed"] = sorted(result.updates)
 
     # ── 4. Merge the tool's state updates
     updates.update(result.updates)
@@ -289,20 +317,12 @@ def dispatch(state: dict) -> dict:
     ]
     updates["warnings"] = new_warnings
 
-    # ── 6. Legacy sync: keep extracted_tasks (dicts) in step with tasks for the old planner.
-    # Only needed when this tool actually changed the task list.
-    if "tasks" in result.updates:
-        extracted_dicts = []
-        for t in result.updates["tasks"]:
-            if hasattr(t, "model_dump"):
-                d = t.model_dump()
-                if d.get("deadline"):
-                    d["deadline"] = str(d["deadline"])  # legacy planner expects a string
-                extracted_dicts.append(d)
-            elif isinstance(t, dict):
-                extracted_dicts.append(t)
-        updates["extracted_tasks"] = extracted_dicts
-
+    if call_event:
+        emit_event("state_update", "dispatch", f"Apply {tool_name} updates", {
+            "keys_changed": sorted(updates),
+            "before": {key: before.get(key) for key in updates},
+            "after": {key: fingerprint(value) for key, value in updates.items()},
+        }, parent_event_id=result_detail["event_id"])
     return updates
 
 

@@ -313,14 +313,18 @@ cp .env.example .env
 #   ROUTER_MODEL=openai/gpt-oss-20b    TOOL_MODEL=openai/gpt-oss-20b
 #   ORCH_MODEL=openai/gpt-oss-120b     PLANNER_MODEL=openai/gpt-oss-120b
 
-# 3. Run the demo (router → ingest → orchestrator loop, on fixture data)
+# 3. Run the planning demo with local fixtures
 python main.py
 
 # 4. Run the tests (no API key needed)
 python -m pytest -q
 ```
 
-The demo streams one line per node (router decision, ingest counts, each orchestrator pick, gate decision and tool summary). It then prints the final workspace: tasks with sources, merged duplicates, deadline conflicts waiting for confirmation, and warnings.
+The demo streams routing, ingest, and tool decisions. It prompts for any pending deadline confirmations, then prints the validated plan with source references and warnings. Pass a request with `python main.py "Plan my study week"`. The trace path appears at the start of the run.
+
+Planning starts at the run's local date and time in `TIMEZONE`. Date-only deadlines are treated as the start of the deadline date. The repository's historical fixtures keep their original dates, so expired tasks appear as overdue. Calendar exceptions and optional `state/preferences.json` settings affect availability. Preferences accept `study_day_start`, `study_day_end`, `max_study_hours_per_day`, and `no_study_days` with weekday abbreviations such as `["sat", "sun"]`.
+
+Use the printed trace path with `scripts/trace_report.py`. The available commands are `summary RUN`, `timeline RUN`, `explain RUN --block 1`, `untrusted RUN`, and `diff RUN_A RUN_B`. Each `RUN` accepts a run ID or a JSONL path.
 
 ---
 
@@ -377,7 +381,7 @@ Tools never write state directly. A tool's runner returns a `ToolResult` with `u
 <details>
 <summary><b>Is anything checking each tool call before the next step?</b></summary>
 
-Yes, at three levels. **Before** a call, the policy gate checks the allowlist, budget, loops and prerequisites. **Inside** a tool, Pydantic schemas plus Python checks run (dedup group checks, the conflict claim guard, effort clamping). **After** planning, the validator checks rules V1–V10, sends structured feedback for up to 3 retries, and then falls back to a greedy planner.
+Yes, at three levels. **Before** a call, the policy gate checks the allowlist, budget, loops and prerequisites. **Inside** a tool, Pydantic schemas plus Python checks run (dedup group checks, the conflict claim guard, effort clamping). **After** planning, the validator checks rules V1–V10, sends structured feedback on retries, and then falls back to a greedy planner after the configured model-attempt limit.
 </details>
 
 <details>
@@ -406,25 +410,21 @@ LangGraph prefers nodes as plain functions over a typed state. That is functiona
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
-| **M0** Foundation | Config, Pydantic contracts, state, provider protocol, `FileProvider`, tracing | ✅ done, except: tracing is not yet wired into nodes |
+| **M0** Foundation | Config, Pydantic contracts, state, provider protocol, `FileProvider`, tracing | ✅ fixture planning path traced |
 | **M1** Calendar-aware planning | Free slots, exceptions store | ✅ done |
 | **M2** Router + orchestrator | Router, orchestrator loop, policy gate, guard, registry | ✅ done, except: the `ask_clarification` node is still missing |
 | **M3** Real input via MCP | Gmail / Calendar / docs servers, OAuth, `McpProvider` | ⏳ stubs only |
 | **M4** Full tool set | Classify, extract, dedup, conflicts, effort (zero-shot) | ✅ done |
-| **M5** Planning LLM | Planner on free slots, validator V1–V10, retry + greedy fallback, formatter | ⏳ old Phase-0 version in place |
+| **M5** Planning LLM | Planner on free slots, validator V1–V10, retry + greedy fallback, formatter | ✅ validated fixture planning path, including retry and fallback |
 | **M6** Command flow + publish | Cancel/move commands, partial replan, Study Plan calendar write | ⏳ not started |
 | **M7** RAG effort + documents | Chroma history index, `rag_llm` and `knn` modes, `read_document` | ⏳ not started |
 | **M8** Evaluation | Scenario + red-team suites, ablation tables, final report | ⏳ not started |
 
 ### Known technical debt
 
-- `orchestrator_llm` falls back **silently** to a fixed sequence when the LLM fails. It must emit a traced `failure` + `fallback` event instead.
-- `agent/llm.py` returns one model. It should give `traced_llm_call(role, …)` per-role models.
-- The graph is compiled without a checkpointer, so `interrupt()` cannot resume yet. It needs `MemorySaver` and a resume path in `main.py`.
-- `main.py` stops before `confirm_conflicts`, and the router's `unclear` route goes straight to `output`.
+- Unclear requests get a clarification prompt. Calendar command execution is part of Phase D.
 - `requirements.txt` lists only the core packages. Pin the full set (see 14.6).
 - `.env.example` still names the retired Llama models.
-- Nodes do not carry `run_id` in state yet.
 
 ---
 
@@ -438,13 +438,14 @@ The order puts the most important work first: tracing, then a real planner, then
 
 Every later milestone depends on this: a node only counts as done when its trace events are emitted and tested.
 
-- [ ] `traced_llm_call(role, prompt_id, messages, schema, context_manifest)` in `agent/llm.py`. It must be the **only** place the LLM client is used, and it handles per-role models, retry with backoff on 429, and one `llm_call` event per attempt.
-- [ ] Add `run_id` to state. Call `start_run()` in `main.py` and emit `run_start` (config snapshot, prompt hashes) and `run_end` (counts, duration).
-- [ ] Apply `@traced_node` to every node.
-- [ ] Emit the per-node events: router `route_decision`; ingest `ingest_source` + `guard_scan`; orchestrator `llm_decision`; gate `gate_decision`; dispatch `tool_call` / `tool_result` / `state_update`; tools `dedup_decision`, `conflict_resolution`, `effort_estimate`.
-- [ ] Replace the silent orchestrator fallback with `failure` + `fallback` events.
-- [ ] Contract tests: (1) no LLM client use outside `llm.py`, (2) AST check that every `except` either emits `failure` or re-raises, (3) required events per node with a mocked LLM, (4) integrity: `seq` increases and every `parent_event_id` exists, (5) a crash inside a tool still leaves `failure` + `run_end(error)` in the trace.
-- [ ] `scripts/trace_report.py` with `timeline <run>`, `summary <run>`, `untrusted <run>`, `diff <a> <b>`.
+- [x] `traced_llm_call(role, prompt_id, messages, schema, context_manifest)` in `agent/llm.py`. It must be the **only** place the LLM client is used, and it handles per-role models, retry with backoff on 429, and one `llm_call` event per attempt.
+- [x] Add `run_id` to state. Call `start_run()` in `main.py` and emit `run_start` (config snapshot, prompt hashes) and `run_end` (counts, duration).
+- [x] Apply `@traced_node` to every node.
+- [x] Emit the per-node events: router `route_decision`; ingest `ingest_source` + `guard_scan`; orchestrator `llm_decision`; gate `gate_decision`; dispatch `tool_call` / `tool_result` / `state_update`; tools `dedup_decision`, `conflict_resolution`, `effort_estimate`.
+- [x] Replace the silent orchestrator fallback with `failure` + `fallback` events.
+- [x] Verify that the LLM client is centralized, the mocked fixture run emits the required events, parent IDs resolve to earlier events, and a tool crash leaves `failure` and `run_end(error)`.
+- [x] Check that application exceptions are traced or propagated, with explicit exceptions for expected control flow.
+- [x] `scripts/trace_report.py` with `timeline <run>`, `summary <run>`, `untrusted <run>`, `diff <a> <b>`, and `explain <run> --block N`.
 
 <details>
 <summary>Reference: event types and failure taxonomy</summary>
@@ -457,18 +458,18 @@ Every later milestone depends on this: a node only counts as done when its trace
 
 **Failure classes:** `llm_invalid_output`, `schema_validation`, `llm_rate_limit`, `llm_timeout`, `llm_empty_or_refusal`, `mcp_unavailable`, `mcp_tool_error`, `source_unavailable`, `guard_flagged`, `policy_blocked`, `budget_exceeded`, `loop_detected`, `validator_hard_fail`, `planner_fallback_used`, `human_declined`, `state_inconsistency`, `unexpected_exception`. Each `failure` records the class, attempt, max attempts, whether it recovered, and the recovery action.
 
-**Privacy:** `TRACE_REDACT=true` stores a hash and an 80-character preview instead of email or document text. Only synthetic-data traces (`state/traces/eval/`) go into the report.
+**Privacy:** `TRACE_REDACT=true` stores hashes for sensitive free text. Traces retain structured IDs, dates, and metrics. Raw model output is captured only when redaction is disabled and `TRACE_CAPTURE_FULL_TEXT=true`. Use synthetic-data traces for the report.
 </details>
 
-### Phase B — Planner, validator, formatter (M5)  ·  ~3 days
+### Phase B — Planner, validator, formatter (M5)
 
-- [ ] **Planner step A:** use `free_slots.py` from *today* in `TIMEZONE` up to `min(latest deadline, today + PLANNING_HORIZON_DAYS)`, replacing the fixed Phase-0 reference date.
-- [ ] **Planner step B:** large LLM with `with_structured_output(list[ScheduleBlock])`. Each block has `task_id`, date, start, end and a one-sentence reason. Prompt rules: use only the given free slots, finish a day before the deadline where possible, hours per task = effort, at most `MAX_STUDY_HOURS_PER_DAY`, higher grade weight and earlier deadline first, list whatever does not fit.
-- [ ] **`greedy_plan()` fallback:** the existing greedy planner, kept as a pure function and used after `MAX_PLAN_RETRIES` failed attempts (emit a `fallback` event).
-- [ ] **Validator:** pure Python returning `ValidationResult` with typed `ValidationIssue`s. It never parses strings to decide validity.
-- [ ] Conditional edges `valid → formatter`, `retry → planner` (with structured issue feedback), `give_up → formatter`.
-- [ ] **Formatter:** schedule by day with each block's reason, resolved conflicts and their reasons, merged duplicates, low-trust and overload warnings, unavailable sources. No LLM.
-- [ ] Extend `main.py` to run the full plan path, including resuming `confirm_conflicts` with a `MemorySaver` checkpointer.
+- [x] **Planner step A:** use `free_slots.py` from *today* in `TIMEZONE` up to `min(latest deadline, today + PLANNING_HORIZON_DAYS)`, replacing the fixed Phase-0 reference date.
+- [x] **Planner step B:** large LLM with `with_structured_output(PlanProposal)`. Each block has `task_id`, date, start, end and a one-sentence reason. Prompt rules: use only the given free slots, finish a day before the deadline where possible, hours per task = effort, at most `MAX_STUDY_HOURS_PER_DAY`, higher grade weight and earlier deadline first, list whatever does not fit.
+- [x] **`greedy_plan()` fallback:** a pure function used after `MAX_PLAN_RETRIES` failed proposal attempts or when the model is unavailable. A `fallback` event records why.
+- [x] **Validator:** pure Python returning `ValidationResult` with typed `ValidationIssue`s. It never parses strings to decide validity.
+- [x] Conditional edges route invalid model plans back to the planner with structured feedback. The fallback schedule is validated before formatting.
+- [x] **Formatter:** schedule by day with each block's reason, resolved conflicts and their reasons, merged duplicates, low-trust and overload warnings, unavailable sources. No LLM.
+- [x] Extend `main.py` to run the full plan path, including resuming `confirm_conflicts` with a `MemorySaver` checkpointer.
 
 | Rule | Check | Severity |
 | --- | --- | --- |
@@ -478,10 +479,10 @@ Every later milestone depends on this: a node only counts as done when its trace
 | V4 | Every `task_id` exists (no invented tasks) | hard |
 | V5 | Scheduled hours per task match effort ±0.5 h, unless the task is listed as overload | hard |
 | V6 | Daily hours within `MAX_STUDY_HOURS_PER_DAY` | hard |
-| V7 | No duplicate tasks (same normalized title and deadline) | hard |
+| V7 | No duplicate tasks (same normalized title, course, and deadline) | hard |
 | V8 | No block in the past | hard |
 | V9 | In replan mode, no block changed outside `affected_dates` | hard |
-| V10 | Task finishes less than a day before its deadline, or a day has no rest | soft |
+| V10 | Task finishes less than a day before its deadline, or a week has no rest day | soft |
 
 Overload (total effort exceeds total free hours before the deadlines) is reported as a warning listing the unscheduled tasks. It does not fail validation.
 

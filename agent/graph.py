@@ -32,7 +32,7 @@ from agent.nodes.orchestrator import (
 )
 from agent.nodes.confirm_conflicts import confirm_conflicts
 from agent.nodes.planner import planner
-from agent.nodes.validator import validator
+from agent.nodes.validator import route_after_validation, validator
 from agent.nodes.output_formatter import output_formatter
 
 
@@ -44,7 +44,7 @@ def route_from_router(state: dict) -> str:
     return "output"
 
 
-def build_graph():
+def build_graph(checkpointer=None):
     """Build and compile the LangGraph agent graph."""
     graph = StateGraph(AgentState)
 
@@ -108,7 +108,7 @@ def build_graph():
     # Conflict confirmation leads to planning pipeline
     graph.add_edge("confirm_conflicts", "planner")
     graph.add_edge("planner", "validator")
-    graph.add_edge("validator", "output")
+    graph.add_conditional_edges("validator", route_after_validation, {"planner": "planner", "output": "output"})
     graph.add_edge("output", END)
 
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)

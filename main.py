@@ -1,34 +1,19 @@
-"""
-Academic Workflow Agent — Demo Entry Point
+"""Run the fixture planning demo and write its execution trace."""
 
-Runs the graph on one demo request and shows everything up to the end of the
-orchestrator loop (router → ingest → orchestrator ⇄ policy_gate ⇄ dispatch).
-
-We STOP before confirm_conflicts / planner, because:
-  * confirm_conflicts pauses for a human (interrupt) — not wired into this demo yet
-  * the planner is still the old Phase-0 greedy version
-So the output is: live step-by-step log + the orchestrator's final workspace
-(tasks, duplicates, conflicts, effort, warnings).
-"""
+import argparse
+from inspect import signature
+from time import perf_counter
 
 from langchain_core.messages import ToolMessage
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.types import Command
 
+import config
 from agent.graph import build_graph
+from agent.trace import get_tracer, start_run, trace_text
 
 DEMO_INPUT = "Show me what's due and create a study plan"
-
-# Keys whose values are appended by a reducer — we accumulate them ourselves.
-REDUCER_KEYS = ("messages", "warnings", "trace")
-
-
-def _get(obj, key, default=None):
-    """Read a field from either a Pydantic model or a dict (state holds both)."""
-    if hasattr(obj, key):
-        return getattr(obj, key)
-    if isinstance(obj, dict):
-        return obj.get(key, default)
-    return default
-
 
 def log_step(node: str, upd: dict):
     """Print one readable line (or a few) for each node that just finished."""
@@ -61,94 +46,78 @@ def log_step(node: str, upd: dict):
         print(f"   ⚠ {w}")
 
 
-def orchestrator_finished(node: str, upd: dict) -> bool:
-    """True once the orchestrator loop is over → stop before confirm_conflicts."""
-    if upd.get("orchestrator_done"):                       # dispatch ran "finish" / budget hit
-        return True
-    if node == "orchestrator_llm" and (upd.get("pending_tool_call") or {}).get("name") == "finish":
-        return True                                        # graph routes straight to confirm_conflicts
-    if node == "router" and upd.get("route") != "plan":
-        return True                                        # not a planning request
-    return False
+def demo_checkpointer():
+    # Older LangGraph releases deserialize state without a configurable allowlist.
+    if "allowed_msgpack_modules" not in signature(JsonPlusSerializer).parameters:
+        return MemorySaver()
+
+    model_types = (
+        "RawEmail", "RawLMSItem", "RawDoc", "CalendarEvent", "EmailVerdict",
+        "Task", "SourceRef", "DeadlineClaim", "DuplicateGroup", "ConflictRecord",
+        "ScheduleBlock", "Slot", "PlanningPreferences", "ValidationIssue", "ValidationResult",
+    )
+    serializer = JsonPlusSerializer(
+        allowed_msgpack_modules=[("agent.models", name) for name in model_types],
+    )
+    return MemorySaver(serde=serializer)
 
 
-def print_workspace(state: dict):
-    """Final summary of what the orchestrator built."""
-    tasks = state.get("tasks", []) or []
-    print("\n" + "=" * 62)
-    print("   ORCHESTRATOR RESULT")
-    print("=" * 62)
-
-    print(f"\nTASKS ({len(tasks)}):")
-    print("─" * 62)
-    for t in sorted(tasks, key=lambda x: str(_get(x, "deadline") or "9999")):
-        sources = ", ".join(f"{_get(s, 'kind')}:{_get(s, 'id')}" for s in _get(t, "sources", []) or [])
-        effort = _get(t, "effort_hours")
-        print(f"  • {_get(t, 'title')}  [{_get(t, 'course') or '?'}]")
-        print(f"      type={_get(t, 'task_type')}  deadline={_get(t, 'deadline') or 'none'}  "
-              f"effort={effort if effort is not None else '?'}h  sources=[{sources}]")
-
-    groups = state.get("duplicate_groups", []) or []
-    print(f"\nDUPLICATES MERGED ({len(groups)}):")
-    print("─" * 62)
-    for g in groups:
-        print(f"  • {_get(g, 'merged_title')}  ← {_get(g, 'task_ids')}  "
-              f"(conf {_get(g, 'confidence')})")
-        print(f"      {_get(g, 'reason')}")
-
-    conflicts = state.get("conflicts", []) or []
-    print(f"\nDEADLINE CONFLICTS ({len(conflicts)})  — awaiting human confirmation:")
-    print("─" * 62)
-    for c in conflicts:
-        claims = ", ".join(
-            f"{_get(cl, 'value')} ({_get(_get(cl, 'source'), 'kind')})" for cl in _get(c, "claims", []) or []
-        )
-        print(f"  • task {_get(c, 'task_id')}: claims [{claims}]")
-        print(f"      proposed={_get(c, 'proposed')}  status={_get(c, 'status')}  — {_get(c, 'reason')}")
-
-    warnings = state.get("warnings", []) or []
-    print(f"\nWARNINGS ({len(warnings)}):")
-    print("─" * 62)
-    for w in warnings:
-        print(f"  ⚠ {w}")
-
-    print(f"\nTool calls made: {state.get('tool_calls_made', 0)}")
-    print("=" * 62 + "\n")
-
-
-def main():
+def main(user_input: str = DEMO_INPUT):
     print("=" * 62)
     print("Academic Workflow Agent — Demo")
-    print(f'Input: "{DEMO_INPUT}"')
+    print(f'Input: "{user_input}"')
     print("=" * 62 + "\n")
 
-    graph = build_graph()
+    run_id = start_run(user_input)
+    tracer = get_tracer(run_id)
+    print(f"Trace: {config.TRACE_DIR}/{run_id}.jsonl")
+    graph_config = {
+        "configurable": {"thread_id": run_id},
+        "recursion_limit": max(25, 3 * config.MAX_TOOL_CALLS + 2 * max(1, config.MAX_PLAN_RETRIES) + 10),
+    }
+    graph_input = {"user_input": user_input, "run_id": run_id, "messages": []}
 
-    state: dict = {} #initialising state
-    for step in graph.stream({"user_input": DEMO_INPUT, "messages": []}, stream_mode="updates"):
-        # graph.stream() executes the graph and produces results progressively as execution happens.
-        for node, upd in step.items():
-            upd = upd or {}
-            log_step(node, upd)
+    try:
+        graph = build_graph(checkpointer=demo_checkpointer())
+        while True:
+            interrupts = ()
+            for step in graph.stream(graph_input, config=graph_config, stream_mode="updates"):
+                for node, update in step.items():
+                    if node == "__interrupt__":
+                        interrupts = update
+                    else:
+                        log_step(node, update or {})
+            if not interrupts:
+                break
 
-            # Keep our own running copy of the state for the final summary
-            for k, v in upd.items():
-                if k in REDUCER_KEYS:
-                    if k not in state:
-                        state[k] = []
+            prompt = interrupts[0].value
+            question = prompt["question"]
+            requested = tracer.emit("human_interrupt", "confirm_conflicts", "Request deadline confirmation", {
+                "task_id": prompt["task_id"], "question": trace_text(question), "outcome": "requested",
+            }, status="paused")
+            started = perf_counter()
+            response = input(f"\n{question}\n> ")
+            tracer.emit("human_interrupt", "confirm_conflicts", "Receive deadline confirmation", {
+                "task_id": prompt["task_id"], "response": trace_text(response), "outcome": "answered",
+            }, parent_event_id=requested, duration_ms=int((perf_counter() - started) * 1000))
+            graph_input = Command(resume=response)
 
-                    if v:
-                        state[k].extend(v)
-                else:
-                    state[k] = v
-
-            if orchestrator_finished(node, upd):
-                print_workspace(state)
-                return   # stop here — skip confirm_conflicts + legacy planner
-
-    # Only reached if the graph ended without the orchestrator finishing
-    print_workspace(state)
+        state = graph.get_state(graph_config).values
+        print(state.get("plan_output", ""))
+    except BaseException as exc:
+        # Nodes close their own failed runs. Record failures outside a node here.
+        if not tracer.closed:
+            tracer.emit("failure", "system", type(exc).__name__, {
+                "class": "unexpected_exception", "component": "cli",
+                "attempt": 1, "max_attempts": 1, "recovered": False, "recovery_action": "raise",
+            }, status="error")
+            tracer.close("error")
+        raise
+    else:
+        tracer.close()
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("request", nargs="?", default=DEMO_INPUT)
+    main(parser.parse_args().request)

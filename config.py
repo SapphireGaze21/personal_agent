@@ -41,7 +41,7 @@ MAX_PLAN_RETRIES = int(os.getenv("MAX_PLAN_RETRIES", "3"))
 STUDY_DAY_START = os.getenv("STUDY_DAY_START", "08:00")
 STUDY_DAY_END = os.getenv("STUDY_DAY_END", "20:00")
 SLOT_MINUTES = int(os.getenv("SLOT_MINUTES", "30"))
-MAX_STUDY_HOURS_PER_DAY = float(os.getenv("MAX_STUDY_HOURS_PER_DAY", "12.0"))  # raised from 6 (note: legacy planner doesn't read this yet)
+MAX_STUDY_HOURS_PER_DAY = float(os.getenv("MAX_STUDY_HOURS_PER_DAY", "12.0"))
 PLANNING_HORIZON_DAYS = int(os.getenv("PLANNING_HORIZON_DAYS", "14"))
 
 # ─── Effort Estimation ──────────────────────────────────────

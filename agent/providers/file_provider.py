@@ -19,6 +19,7 @@ from typing import List, Optional
 
 from .base import DataProvider
 from ..models import RawEmail, RawLMSItem, RawDoc, CalendarEvent
+from ..trace import emit_event, trace_text
 
 
 DAY_MAP = {
@@ -146,8 +147,13 @@ class FileProvider:
                             content=content,
                         )
                     )
-                except Exception:
-                    pass
+                except OSError as exc:
+                    emit_event("failure", "ingest", "Unable to read inbox document", {
+                        "class": "source_unavailable", "component": "file_provider",
+                        "document": trace_text(file.name), "exception_type": type(exc).__name__,
+                        "attempt": 1, "max_attempts": 1, "recovered": True,
+                        "recovery_action": "skip_document",
+                    }, status="error")
         return docs
 
     async def get_busy_events(self, start: date, end: date) -> List[CalendarEvent]:
