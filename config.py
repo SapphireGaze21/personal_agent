@@ -24,13 +24,14 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 # ─── Data Source & Timezone ─────────────────────────────────
 DATA_MODE = os.getenv("DATA_MODE", "files")  # "files" | "mcp"
 TIMEZONE = os.getenv("TIMEZONE", "Asia/Kolkata")
+CALENDAR_IDS = [c.strip() for c in os.getenv("CALENDAR_IDS", "primary").split(",") if c.strip()]
 
 # ─── Model Selection ────────────────────────────────────────
-ROUTER_MODEL = os.getenv("ROUTER_MODEL", "llama-3.1-8b-instant")
-TOOL_MODEL = os.getenv("TOOL_MODEL", "llama-3.1-8b-instant")
-ORCH_MODEL = os.getenv("ORCH_MODEL", "llama-3.3-70b-versatile")
+ROUTER_MODEL = os.getenv("ROUTER_MODEL", "openai/gpt-oss-20b")
+TOOL_MODEL = os.getenv("TOOL_MODEL", "openai/gpt-oss-20b")
+ORCH_MODEL = os.getenv("ORCH_MODEL", "openai/gpt-oss-120b")
 DEDUP_MODEL = os.getenv("DEDUP_MODEL", TOOL_MODEL)  # small tier: defaults to the same small model as the other tools
-PLANNER_MODEL = os.getenv("PLANNER_MODEL", "llama-3.3-70b-versatile")
+PLANNER_MODEL = os.getenv("PLANNER_MODEL", "openai/gpt-oss-120b")
 
 # ─── Thresholds & Limits ────────────────────────────────────
 ROUTER_MIN_CONFIDENCE = float(os.getenv("ROUTER_MIN_CONFIDENCE", "0.7"))

@@ -35,3 +35,7 @@ venv/
 
 # Chroma DB
 rag/chroma_db/
+
+# Personal study notes
+/NOTES.md
+/notes_answers.md

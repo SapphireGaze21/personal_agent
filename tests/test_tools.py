@@ -239,6 +239,7 @@ class TestEmailClassifier(unittest.TestCase):
         result = classify_emails([])
         self.assertEqual(result, {})
 
+    @patch.dict("os.environ", {"GROQ_API_KEY": ""})  # the tool falls back to the environment
     @patch("agent.tools.email_classifier.config")
     def test_no_api_key_defaults_to_academic(self, mock_config):
         from agent.tools.email_classifier import classify_emails

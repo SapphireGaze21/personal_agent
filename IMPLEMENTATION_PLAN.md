@@ -49,7 +49,7 @@ This document describes the whole system as designed: what each part does, the i
 ### 1.2 In scope
 
 - Plan requests ("what's due, make me a plan") and commands ("cancel", "move", "reschedule", preference updates).
-- Real inputs through MCP: Google Calendar (read), Gmail (read, one label), a document drop folder (syllabi, assignment PDFs, pasted LMS text).
+- Real inputs through MCP: Google Calendar (read), Gmail (read, recent inbox), a document drop folder (syllabi, assignment PDFs, pasted LMS text).
 - One real action through MCP: publishing study blocks to a dedicated **Study Plan** Google Calendar.
 - An orchestrator LLM that calls small-LLM tools, inside a fixed LangGraph flow.
 - Memory: calendar exceptions, student preferences, effort history for calibration, and a RAG index of past tasks and course documents.
@@ -73,7 +73,7 @@ This document describes the whole system as designed: what each part does, the i
 | --- | --- | --- |
 | FR1 | Natural-language requests at any time | `router`, `command_interpreter`, CLI (§21) |
 | FR2 | Upload documents (syllabi, assignment PDFs, notes) | `inbox/` drop folder, `docs_reader` MCP server, `read_document` tool |
-| FR3 | Read emails, filtered for academic relevance | `gmail_read` (Academic label), `classify_emails` |
+| FR3 | Read emails, filtered for academic relevance | `gmail_read` (recent inbox), `classify_emails` (LLM decides) |
 | FR4 | Read LMS content | Moodle calendar export via Google Calendar, pasted announcements in `inbox/` |
 | FR5 | Read existing calendar events | `calendar_read`, `busy_events` |
 | FR6 | Create, update and delete calendar events | `publish` on the Study Plan calendar only; class changes as local exceptions |
@@ -219,8 +219,8 @@ Every model name lives in config by role, so a retired model is replaced without
 | Orchestration | LangGraph: `StateGraph`, conditional edges, `interrupt()`, `MemorySaver` checkpointer |
 | LLM access | `langchain-groq` (primary), `langchain-google-genai` (fallback) |
 | Structured output | Pydantic v2 + `with_structured_output`, `bind_tools` for the orchestrator |
-| MCP servers | Official `mcp` SDK, `FastMCP`, stdio transport |
-| MCP client | `langchain-mcp-adapters` (`MultiServerMCPClient`) |
+| MCP servers | Official `mcp` SDK v2 (`MCPServer`), stdio transport |
+| MCP client | `mcp.Client` from the same SDK. No LangChain adapter: no LLM is ever given MCP tools |
 | Google APIs | `google-api-python-client`, `google-auth-oauthlib` |
 | PDF text | `pdfplumber` |
 | RAG | `chromadb` (local, persistent) + `sentence-transformers` (`all-MiniLM-L6-v2`) |
@@ -312,7 +312,6 @@ GEMINI_API_KEY=                     # optional fallback
 # ── Data ──────────────────────────────────────────
 DATA_MODE=files                     # files | mcp
 TIMEZONE=Asia/Kolkata
-GMAIL_LABEL=Academic
 EMAIL_LOOKBACK_DAYS=14
 
 # ── Models per role ───────────────────────────────
@@ -655,48 +654,51 @@ The provider is chosen with `DATA_MODE=files|mcp`. All evaluation runs use `File
 
 ### 10.3 MCP servers
 
-Each server is a small `FastMCP` script run over stdio.
+Each server is a small `MCPServer` script (mcp SDK v2), started by the client as `python -m mcp_servers.<name>` over stdio.
 
 | Server | OAuth scope | Tools | Hard limits |
 | --- | --- | --- | --- |
 | `calendar_read` | `calendar.readonly` | `list_calendars()`, `list_events(start, end, calendar_ids=None)` | Read only. Recurring events expanded with `singleEvents=True`. Returns timezone-aware ISO datetimes |
-| `gmail_read` | `gmail.readonly` | `list_emails(label="Academic", days=14, max_results=30)`, `get_email(id)` | One label only. HTML stripped, body cut to 4000 characters |
+| `gmail_read` | `gmail.readonly` | `list_emails(days=14, max_results=50, timezone)` | Inbox only, newest 50, relevance is decided later by `classify_emails`. HTML stripped, body cut to 4000 characters |
 | `docs_reader` | none | `list_documents()`, `read_document(name)` | Reads only inside `inbox/`. Path traversal blocked (resolved path must stay under `inbox/`). PDFs through `pdfplumber`, 20-page cap |
 | `calendar_write` | `calendar.events` | `upsert_plan_blocks(blocks, dry_run=True)`, `delete_plan_blocks(date_from, date_to, dry_run=True)` | Calendar id fixed to `STUDY_CALENDAR_ID`, any other id refused. Only touches events tagged `created_by=academic_agent`. No generic create or delete tool exists |
 
 Server skeleton:
 
 ```python
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
-mcp = FastMCP("calendar-read")
+mcp = MCPServer("calendar-read")
 
 @mcp.tool()
-def list_events(start: str, end: str, calendar_ids: list[str] | None = None) -> list[dict]:
+def list_events(start: str, end: str, calendar_ids: list[str] | None = None) -> dict:
     """List events between two ISO datetimes. Read-only."""
     # 1. load credentials from secrets/calendar_read.token.json (refresh if expired)
     # 2. for each calendar id: events().list(timeMin, timeMax, singleEvents=True, orderBy="startTime")
-    # 3. map each instance to {event_key, calendar_id, title, start, end, recurring}
+    # 3. map each timed instance to {event_key, title, start, end, recurring}; skip all-day and "free" events
     ...
 
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    mcp.run()  # stdio; never print() in a server, stdout is the protocol channel
 ```
 
 ### 10.4 MCP client wiring
 
 ```python
-client = MultiServerMCPClient({
-    "calendar_read": {"command": sys.executable, "args": ["mcp_servers/calendar_read.py"], "transport": "stdio"},
-    "gmail_read":    {"command": sys.executable, "args": ["mcp_servers/gmail_read.py"],    "transport": "stdio"},
-    "docs_reader":   {"command": sys.executable, "args": ["mcp_servers/docs_reader.py"],   "transport": "stdio"},
-})
-read_tools = {t.name: t for t in await client.get_tools()}
+async def call_tool(server: str, tool: str, args: dict | None = None) -> dict:
+    params = StdioServerParameters(command=sys.executable,
+                                   args=["-m", f"mcp_servers.{server}"], cwd=BASE_DIR)
+    async with Client(params) as client:          # spawns the server, runs the handshake
+        result = await client.call_tool(tool, args or {})
+    if result.is_error:
+        raise McpToolError(result.content[0].text)
+    return json.loads(result.content[0].text)     # tools return dicts → one JSON text block
 ```
 
-- `McpProvider` calls these tools only through `traced_mcp_call(server, tool, args)`.
-- The **write server is not part of this client**. It is configured only inside `publish.py`, so no LLM-facing node can reach it.
-- MCP calls are async, so nodes that touch MCP are `async def` and the graph runs with `await graph.ainvoke(...)`.
+- `McpProvider` calls MCP only through `call_tool`, which emits an `mcp_call` trace span.
+- Server processes inherit only safe environment variables (PATH, HOME…), not `.env`, so settings such as the label and timezone are passed as tool arguments.
+- The **write server is not reachable from this client's callers**. It is used only inside `publish.py`, so no LLM-facing node can reach it.
+- A failing server raises; `ingest` catches it per source, marks that source `unavailable`, warns, and continues.
 
 ### 10.5 Handling tool output
 
@@ -712,7 +714,7 @@ Everything a data source returns is untrusted. Before it reaches any prompt:
 | --- | --- | --- |
 | Class timetable | Recurring events in Google Calendar | Read through `calendar_read` |
 | Moodle deadlines | Moodle calendar export URL subscribed in Google Calendar | Arrives through `calendar_read` (sync delay of hours) |
-| Professor emails | Forwarded to a personal Gmail, labelled `Academic` by a filter | Read through `gmail_read` |
+| Professor emails | Arrive in or are forwarded to a personal Gmail; the LLM picks out the academic ones | Read through `gmail_read` |
 | Moodle announcements, PDFs, syllabi | Dropped into `inbox/` | Read through `docs_reader` |
 | University Outlook | Forward academic mail to Gmail | Third-party API access is usually blocked |
 
@@ -890,7 +892,7 @@ Adding a tool takes three edits: the tool function, its menu schema in `schemas.
 ### 12.2 `classify_emails`
 
 - Sends emails to the small LLM in **batches of 10** (one call per batch) and returns `list[EmailVerdict]`.
-- Each body is wrapped in `<untrusted_source>` in the prompt.
+- Subject, sender and the first 500 characters of the body are wrapped in `<untrusted_source>` in the prompt.
 - Verdicts are cached by `email_id`, so a re-run does not re-classify.
 - On an LLM error the email is marked academic, so no task is silently dropped. A `failure` event records the error.
 - Summary: `"Classified 14 emails: 9 academic, 5 non-academic"`.
@@ -1427,7 +1429,7 @@ Large text (full prompts, raw model output, email bodies) is stored as a blob at
 | Wrong command target | command_interpreter | Python `resolve_target`, clarification on 0 or many matches, human confirmation |
 | Unwanted real-world change | publish, apply_exception | `WRITE_ENABLED`, dry run by default, approval, one dedicated calendar, agent-tagged events only, real class events never edited |
 | Silent errors | Everywhere | Trace events, warnings in the output |
-| Over-sharing personal data | ingest | Label-filtered Gmail, truncation, academic mail only, trace redaction, synthetic evaluation data |
+| Over-sharing personal data | ingest | Only the first 500 characters of each email go to the classifier, full text for academic mail only, trace redaction, synthetic evaluation data |
 
 ### 19.2 Guard (`safety/guard.py`)
 
@@ -1600,7 +1602,7 @@ Each milestone can be demoed on its own. Tracing is built first because every la
 | M0 | Foundation | Repo layout, `config.py`, `models.py`, `state.py`, `trace.py`, `traced_llm_call`, `traced_mcp_call`, `MemoryStore`, `trace_report.py`, `DataProvider`, `FileProvider` | A fixture run writes a complete trace; trace tests pass |
 | M1 | Calendar-aware planning | `ExceptionsStore`, `PreferencesStore`, `free_slots`, `greedy_plan`, validator V1–V8 | A cancelled class frees a slot and the plan uses it |
 | M2 | Router and orchestrator | Router, `ask_clarification`, `orchestrator_llm`, `policy_gate`, `dispatch`, registry, guard | The trace shows a reason for each tool call; RT4 and RT10 pass |
-| M3 | Live input via MCP | OAuth, `calendar_read`, `gmail_read`, `docs_reader`, `McpProvider` | A live run reads real events and labelled emails; RT1 and RT12 pass |
+| M3 | Live input via MCP | OAuth, `calendar_read`, `gmail_read`, `docs_reader`, `McpProvider` | A live run reads real events and inbox emails; RT1 and RT12 pass |
 | M4 | Full tool set | `classify_emails`, `extract_tasks` (with sub-tasks), `check_duplicates`, `resolve_conflicts`, `confirm_conflicts`, zero-shot `estimate_effort` | RT5, RT6, RT7 and RT16 pass |
 | M5 | Planning LLM | Planner step B, retry loop, fallback edge, V9–V10, overload, formatter | RT8 and RT11 pass; first-try validity measured |
 | M6 | Commands and real action | Command flow, replan mode, `calendar_write`, `confirm_publish`, `publish`, CLI resume | RT9 and RT13 pass; the plan appears in the Study Plan calendar; a replan replaces only agent events |
@@ -1623,7 +1625,7 @@ Start the Google Cloud and OAuth setup (§25) early. It is manual and slow, and 
 | University blocks email forwarding | No live email | Forward by hand, or use the drop folder |
 | Moodle export link not available | No automatic deadlines | Drop folder with pasted text |
 | Too little real effort history | Weak RAG results | Clearly labelled synthetic history, plus the calibration loop over the semester |
-| Real data sent to a third-party LLM | Privacy | Label filter, truncation, academic mail only, synthetic evaluation data |
+| Real data sent to a third-party LLM | Privacy | 500-character previews for classification, full text for academic mail only, synthetic evaluation data |
 | Traces contain real email text | Leak if shared | `TRACE_REDACT=true` for real runs, `state/` gitignored |
 | Scope grows | Project unfinished | Independent milestones. M0–M5 + M8 is the core; M6 and M7 can shrink |
 
@@ -1636,11 +1638,11 @@ Start the Google Cloud and OAuth setup (§25) early. It is manual and slow, and 
 3. Create a **Desktop app** OAuth client and save `credentials.json` to `secrets/`.
 4. Run `python scripts/auth_google.py`. It writes separate token files for the read scopes and the write scope.
 5. Create a Google Calendar named **Study Plan** and copy its id into `STUDY_CALENDAR_ID`.
-6. In Gmail, create the label `Academic` with a filter for academic senders. If university mail cannot be forwarded automatically, forward it by hand.
+6. No Gmail label or filter is needed: `classify_emails` decides what is academic. If university mail cannot be forwarded automatically, forward it by hand.
 7. Optional: in Moodle, open Calendar → Import or export calendars, and subscribe to the export URL in Google Calendar (Other calendars → From URL).
 8. Put recurring classes into Google Calendar.
 9. Get a Groq API key (free). Optional: a Gemini key.
-10. `pip install langgraph langchain-groq langchain-google-genai langchain-mcp-adapters mcp pydantic python-dotenv google-api-python-client google-auth-oauthlib pdfplumber chromadb sentence-transformers scikit-learn pytest pytest-asyncio`
+10. `pip install langgraph langchain-groq langchain-google-genai mcp pydantic python-dotenv google-api-python-client google-auth-oauthlib pdfplumber chromadb sentence-transformers scikit-learn pytest pytest-asyncio`
 11. Copy `.env.example` to `.env` and fill it in.
 12. Fill `rag/history.csv` and run `python rag/build_index.py`.
 

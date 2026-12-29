@@ -7,7 +7,7 @@
 ![Pydantic](https://img.shields.io/badge/Pydantic-v2-E92063)
 ![Groq](https://img.shields.io/badge/LLM-Groq%20free%20tier-F55036)
 ![MCP](https://img.shields.io/badge/Model%20Context%20Protocol-integration-555)
-![Tests](https://img.shields.io/badge/tests-53%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-84%20passing-brightgreen)
 
 > **One sentence:** LLMs make the judgements, Python checks every one of them. Text from emails and documents is treated as untrusted input, and every decision the agent makes is recorded, so each safety control can be switched off and measured.
 
@@ -212,7 +212,7 @@ Nodes never call each other. Each node returns a **partial state update**, LangG
 
 | Tool | Design highlights |
 | --- | --- |
-| **Email classifier** | Batches 10 emails per LLM call to stay within free-tier limits. Bodies are wrapped in `<untrusted_source>`. On error it marks the email academic, so no task is silently lost |
+| **Email classifier** | Batches 10 emails per LLM call to stay within free-tier limits. Email text is wrapped in `<untrusted_source>`. On error it marks the email academic, so no task is silently lost |
 | **Task extractor** | Unstructured text becomes typed `Task` objects with stable ids, `SourceRef` provenance and `DeadlineClaim`s. Items the guard flagged give `trust="low"` tasks |
 | **Duplicate checker** | The LLM proposes groups of tasks that are the same deliverable. Python checks the answer (ids exist, at least 2 per group, no id in two groups) and merges groups at confidence ≥ 0.7, keeping every source and claim. Below 0.7 it only warns. It is told that "Lab 4 vs Lab 5" are different tasks |
 | **Conflict resolver** | Pure Python, no LLM: the claim with the newest `source_time` is proposed (with no timestamps, the first claim). Each proposal is a visible, *pending* `ConflictRecord`. In `confirm_conflicts` the student accepts it or overrides it, and an override is accepted **only if it equals a date one of the sources actually claimed** |
@@ -232,7 +232,7 @@ A `DataProvider` protocol (`get_emails`, `get_lms_items`, `get_documents`, `get_
 | Provider | Status | Backed by |
 | --- | --- | --- |
 | `FileProvider` | ✅ built | `data/*.txt` fixtures (emails, LMS, weekly recurring classes), `inbox/` |
-| `McpProvider` | 🚧 planned | Read-only MCP servers for Google Calendar, Gmail (`Academic` label only) and a document drop folder |
+| `McpProvider` | ✅ built | Read-only MCP servers for Google Calendar, Gmail (recent inbox; the LLM decides what is academic) and a document drop folder |
 
 ---
 
@@ -247,7 +247,7 @@ A `DataProvider` protocol (`get_emails`, `get_lms_items`, `get_documents`, `get_
 | **Wrong command target** | Command interpreter | Python `resolve_target`, clarification on 0 or many matches, human confirmation |
 | **Unwanted real-world change** | publish | `WRITE_ENABLED` switch, dry run by default, human approval, one dedicated calendar, agent-tagged events only |
 | **Silent errors** | Everywhere | Trace events plus warnings in the final output |
-| **Over-sharing personal data** | ingest | Label-filtered Gmail, truncated bodies, synthetic data for evaluation |
+| **Over-sharing personal data** | ingest | Classifier sees only the first 500 characters of each email, truncated bodies, synthetic data for evaluation |
 
 ### Policy gate rules (`agent/safety/policy.py`)
 
@@ -270,7 +270,7 @@ Tracing works like a flight recorder. It is what makes the research part possibl
 
 - **`Tracer`** (`agent/trace.py`, ✅ core built): writes one JSON object per event to `state/traces/<run_id>.jsonl` and flushes after each event, so a crashed run still leaves a usable trace. Events have strictly increasing sequence numbers, spans with durations, and `parent_event_id` links between causes and effects. Large payloads are stored as hashed blobs.
 - **`@traced_node`** wraps graph nodes. An exception becomes an `unexpected_exception` failure event, and the run never disappears without a record.
-- **Context manifests** (🚧 planned): each LLM call records which item ids it saw and which of them were untrusted. This makes it possible to follow an injected email from the inbox to every decision it touched.
+- **Context manifests**: each LLM call records which item ids it saw and which of them were untrusted. This makes it possible to follow an injected email from the inbox to every decision it touched.
 
 Example causality chain:
 
@@ -292,7 +292,7 @@ Example causality chain:
 | Agent orchestration | **LangGraph** (state graph, conditional edges, `interrupt()` for human approval) |
 | LLMs | **Groq** free tier through `langchain-groq`: a small model (`gpt-oss-20b`) for the router and tools, a large one (`gpt-oss-120b`) for the orchestrator and planner. Models are set per role in config |
 | Structured output | **Pydantic v2** + `with_structured_output` |
-| Real data (planned) | **Model Context Protocol**: `FastMCP` servers, `langchain-mcp-adapters`, Google Calendar and Gmail APIs, OAuth 2.0, `pdfplumber` |
+| Real data | **Model Context Protocol**: `mcp` SDK v2 servers and client over stdio, Google Calendar and Gmail APIs, OAuth 2.0, `pdfplumber` |
 | RAG (planned) | ChromaDB + `sentence-transformers`, scikit-learn k-NN baseline |
 | Testing | pytest / unittest |
 
@@ -309,9 +309,7 @@ pip install -r requirements.txt pytest
 
 # 2. Configure
 cp .env.example .env
-# set GROQ_API_KEY, and model names that Groq currently serves, e.g.
-#   ROUTER_MODEL=openai/gpt-oss-20b    TOOL_MODEL=openai/gpt-oss-20b
-#   ORCH_MODEL=openai/gpt-oss-120b     PLANNER_MODEL=openai/gpt-oss-120b
+# set GROQ_API_KEY
 
 # 3. Run the planning demo with local fixtures
 python main.py
@@ -322,7 +320,7 @@ python -m pytest -q
 
 The demo streams routing, ingest, and tool decisions. It prompts for any pending deadline confirmations, then prints the validated plan with source references and warnings. Pass a request with `python main.py "Plan my study week"`. The trace path appears at the start of the run.
 
-Planning starts at the run's local date and time in `TIMEZONE`. Date-only deadlines are treated as the start of the deadline date. The repository's historical fixtures keep their original dates, so expired tasks appear as overdue. Calendar exceptions and optional `state/preferences.json` settings affect availability. Preferences accept `study_day_start`, `study_day_end`, `max_study_hours_per_day`, and `no_study_days` with weekday abbreviations such as `["sat", "sun"]`.
+Planning starts at the run's local date and time in `TIMEZONE`. Date-only deadlines are treated as the start of the deadline date. The sample data in `data/` has fixed dates, so tasks appear as overdue once those dates pass. Calendar exceptions and optional `state/preferences.json` settings affect availability. Preferences accept `study_day_start`, `study_day_end`, `max_study_hours_per_day`, and `no_study_days` with weekday abbreviations such as `["sat", "sun"]`.
 
 Use the printed trace path with `scripts/trace_report.py`. The available commands are `summary RUN`, `timeline RUN`, `explain RUN --block 1`, `untrusted RUN`, and `diff RUN_A RUN_B`. Each `RUN` accepts a run ID or a JSONL path.
 
@@ -330,14 +328,16 @@ Use the printed trace path with `scripts/trace_report.py`. The available command
 
 ## 10. Testing
 
-**53 tests, all passing.** None of them need an LLM or a live account: LLM responses are mocked.
+**84 tests, all passing.** None of them need an LLM or a live account: LLM responses are mocked.
 
 | Test file | Tests | Covers |
 | --- | --- | --- |
 | `test_tools.py` | 17 | Registry lookup, dedup group checks and merging, conflict heuristics (and that they never call an LLM), classifier fallback |
+| `test_mcp.py` | 13 | MCP servers and client, Gmail and Calendar mapping, blocked path traversal, a failed source |
+| `test_planning.py` | 8 | Scheduling and plan validation |
 | `test_calendar.py` | 8 | Free-slot interval math, cancellations freeing slots, exceptions store |
 | `test_safety.py` | 8 | Injection patterns, untrusted wrapping, all 4 policy gate rules |
-| `test_trace.py` | 8 | Numbered events, spans and parent links, failure capture, crash → `run_end(error)` |
+| `test_trace.py` | 18 | Retry policy, full mocked planning run, numbered events, spans and parent links, failure capture, crash → `run_end(error)` |
 | `test_confirm_conflicts.py` | 5 | Accept, override with a real claim, reject an invented date, auto-accept switch |
 | `test_router.py` | 4 | Intent routing and the confidence threshold |
 | `test_provider.py` | 3 | Parsing of the fixture files |
@@ -406,14 +406,14 @@ LangGraph prefers nodes as plain functions over a typed state. That is functiona
 
 ## 13. Project status
 
-*As of 2 December 2026.*
+*As of 29 December 2026.*
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
 | **M0** Foundation | Config, Pydantic contracts, state, provider protocol, `FileProvider`, tracing | ✅ fixture planning path traced |
 | **M1** Calendar-aware planning | Free slots, exceptions store | ✅ done |
 | **M2** Router + orchestrator | Router, orchestrator loop, policy gate, guard, registry | ✅ done, except: the `ask_clarification` node is still missing |
-| **M3** Real input via MCP | Gmail / Calendar / docs servers, OAuth, `McpProvider` | ⏳ stubs only |
+| **M3** Real input via MCP | Gmail / Calendar / docs servers, OAuth, `McpProvider` | ✅ read path built; calendar write is part of M6 |
 | **M4** Full tool set | Classify, extract, dedup, conflicts, effort (zero-shot) | ✅ done |
 | **M5** Planning LLM | Planner on free slots, validator V1–V10, retry + greedy fallback, formatter | ✅ validated fixture planning path, including retry and fallback |
 | **M6** Command flow + publish | Cancel/move commands, partial replan, Study Plan calendar write | ⏳ not started |
@@ -424,7 +424,6 @@ LangGraph prefers nodes as plain functions over a typed state. That is functiona
 
 - Unclear requests get a clarification prompt. Calendar command execution is part of Phase D.
 - `requirements.txt` lists only the core packages. Pin the full set (see 14.6).
-- `.env.example` still names the retired Llama models.
 
 ---
 
@@ -510,11 +509,11 @@ Example: *"OS class Monday is cancelled."*
 | Server | OAuth scope | Tools | Hard limits |
 | --- | --- | --- | --- |
 | `calendar_read` | `calendar.readonly` | `list_calendars()`, `list_events(start, end)` | Read only, recurring events expanded |
-| `gmail_read` | `gmail.readonly` | `list_emails(label="Academic", days=14)`, `get_email(id)` | HTML stripped, body cut to 4000 characters |
+| `gmail_read` | `gmail.readonly` | `list_emails(days=14, max_results=50)` | HTML stripped, body cut to 4000 characters |
 | `docs_reader` | none | `list_documents()`, `read_document(name)` | Only inside `inbox/`, path traversal blocked, PDFs through `pdfplumber` |
 | `calendar_write` | `calendar.events` | `upsert_plan_blocks(blocks, dry_run=True)` | Calendar id fixed to `STUDY_CALENDAR_ID`, only touches events tagged `created_by=academic_agent`, idempotent |
 
-- [ ] `McpProvider` with `MultiServerMCPClient`, a `DATA_MODE=files|mcp` switch, and sources run concurrently with `asyncio.gather`. A failed source is marked `unavailable` and the run continues.
+- [x] `McpProvider` with the `mcp` client and a `DATA_MODE=files|mcp` switch. A failed source is marked `unavailable` and the run continues.
 - [ ] `traced_mcp_call()` as the only MCP entry point. The write server is configured **only** inside `publish.py`, so no LLM node can reach it.
 - [ ] `confirm_publish` (dry-run summary: "create N, replace M blocks") → `publish`, only with `WRITE_ENABLED=true` and a valid plan.
 
@@ -525,7 +524,7 @@ Example: *"OS class Monday is cancelled."*
 2. Set up an External OAuth consent screen with your own account as a test user. (In Testing mode, refresh tokens expire after 7 days. Either re-authorise weekly or set the app to "In production".)
 3. Create a Desktop OAuth client and save `credentials.json` to `secrets/` (gitignored). Use separate token files for the read and write scopes.
 4. Create a **Study Plan** calendar and copy its id into `STUDY_CALENDAR_ID`.
-5. In Gmail, add an `Academic` label and a filter for it. If the university blocks auto-forwarding, forward academic emails by hand.
+5. No Gmail label is needed: the email classifier decides what is academic. If the university blocks auto-forwarding, forward academic emails by hand.
 6. Optional: subscribe to Moodle's calendar export URL inside Google Calendar.
 </details>
 
@@ -538,8 +537,8 @@ Example: *"OS class Monday is cancelled."*
 
 ### 14.6 Housekeeping before submission
 
-- [ ] Pin the full `requirements.txt` (`langgraph`, `langchain-groq`, `langchain-mcp-adapters`, `mcp`, `pydantic`, `python-dotenv`, `google-api-python-client`, `google-auth-oauthlib`, `pdfplumber`, `chromadb`, `sentence-transformers`, `scikit-learn`, `pytest`).
-- [ ] Update `.env.example` with the current Groq model names.
+- [ ] Pin the full `requirements.txt` (`langgraph`, `langchain-groq`, `mcp`, `pydantic`, `python-dotenv`, `google-api-python-client`, `google-auth-oauthlib`, `pdfplumber`, `chromadb`, `sentence-transformers`, `scikit-learn`, `pytest`).
+- [x] Update `.env.example` with the current Groq model names.
 - [ ] Regenerate `graph.png` from the final graph and fill in sections 13 and 15.3 of this README.
 
 ### Decisions to confirm with the supervisor
@@ -623,11 +622,11 @@ personal_agent/
 │   ├── safety/               # guard.py (injection scan), policy.py (policy gate)
 │   ├── calendar/             # free_slots.py, exceptions_store.py
 │   └── providers/            # DataProvider protocol, FileProvider, McpProvider
-├── mcp_servers/              # calendar_read, gmail_read, docs_reader (stubs → Phase E)
+├── mcp_servers/              # calendar_read, gmail_read, docs_reader (read-only), google_auth
 ├── data/                     # synthetic fixtures: emails, LMS posts, weekly classes
 ├── scenarios/                # red-team and scenario fixtures (Phase C)
 ├── rag/                      # effort history + index (Phase F)
 ├── inbox/                    # document drop folder
 ├── state/                    # exceptions.json, traces/ (gitignored)
-└── tests/                    # 53 unit tests
+└── tests/                    # 84 tests
 ```

@@ -374,6 +374,41 @@ def test_rate_limit_gets_a_trace_for_each_attempt(isolated_traces, monkeypatch):
     assert delays == [1]
 
 
+@pytest.mark.parametrize("status, headers, message, expected_calls, expected_delays", [
+    (429, {"retry-after": "11"}, "rate limit", 2, [11]),        # wait as long as the provider asks
+    (429, {"retry-after": "3600"}, "daily limit", 1, []),       # too long: fail straight away
+    (400, {}, "tool_use_failed", 2, []),                        # model wrote malformed output: retry
+    (400, {}, "bad request", 1, []),                            # our mistake: retrying cannot help
+])
+def test_retry_policy(monkeypatch, status, headers, message, expected_calls, expected_delays):
+    from types import SimpleNamespace
+
+    import httpx
+    from groq import BadRequestError, RateLimitError
+    from langchain_core.messages import AIMessage
+
+    from agent import llm
+
+    response = httpx.Response(status, headers=headers, request=httpx.Request("POST", "https://example.test"))
+    error = (RateLimitError if status == 429 else BadRequestError)(message, response=response, body=None)
+    calls, delays = [], []
+
+    def invoke(_):
+        calls.append(None)
+        if len(calls) == 1:
+            raise error
+        return AIMessage(content="ok")
+
+    monkeypatch.setattr(llm, "_get_model", lambda *_: SimpleNamespace(invoke=invoke))
+    monkeypatch.setattr(llm.time, "sleep", delays.append)
+    if expected_calls == 1:
+        with pytest.raises(type(error)):
+            llm.traced_llm_call("router", "test_prompt", "hello")
+    else:
+        llm.traced_llm_call("router", "test_prompt", "hello")
+    assert (len(calls), delays) == (expected_calls, expected_delays)
+
+
 def test_model_client_import_is_centralized():
     import ast
     from pathlib import Path

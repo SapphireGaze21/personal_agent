@@ -4,13 +4,22 @@ import json
 import os
 import time
 
-from groq import APITimeoutError, RateLimitError
+from groq import APITimeoutError, BadRequestError, RateLimitError
 from langchain_groq import ChatGroq
 from pydantic import ValidationError
 
 import config
 from agent.models import ContextManifest
 from agent.trace import capture_output, emit_event, event_span, sha256_text
+
+
+MAX_RATE_LIMIT_WAIT = 60  # seconds; a longer wait means a daily limit, so fail instead
+
+
+def _rate_limit_delay(exc, attempt):
+    """Seconds the provider asked us to wait, else exponential backoff."""
+    seconds = exc.response.headers.get("retry-after", "")
+    return int(seconds) if seconds.isdigit() else 2 ** (attempt - 1)
 
 
 def _get_model(model, max_tokens, timeout):
@@ -37,7 +46,7 @@ def traced_llm_call(role, prompt_id, messages, schema=None, context_manifest=Non
     manifest = context_manifest or ContextManifest()
     kwargs = {"contains_untrusted": bool(manifest.untrusted_ids)}
     prompt = json.dumps(messages, default=lambda message: message.model_dump(mode="json"))
-    max_attempts = 3
+    max_attempts = 5  # rate-limit waits and malformed answers share this budget
     for attempt in range(1, max_attempts + 1):
         details = {
             "role": role, "model": model, "temperature": 0, "prompt_id": prompt_id,
@@ -72,7 +81,11 @@ def traced_llm_call(role, prompt_id, messages, schema=None, context_manifest=Non
                     event["parsed_ok"] = True
                 except Exception as exc:
                     rate_limited = isinstance(exc, RateLimitError)
-                    retryable = rate_limited or isinstance(exc, (ValidationError, ValueError))
+                    # Groq answers 400 "tool_use_failed" when the model itself wrote malformed output
+                    malformed = isinstance(exc, BadRequestError) and "tool_use_failed" in str(exc)
+                    delay = _rate_limit_delay(exc, attempt) if rate_limited else 0
+                    retryable = (rate_limited and delay <= MAX_RATE_LIMIT_WAIT) or malformed or isinstance(
+                        exc, (ValidationError, ValueError))
                     retry = retryable and attempt < max_attempts
                     if rate_limited:
                         failure_class = "llm_rate_limit"
@@ -81,7 +94,7 @@ def traced_llm_call(role, prompt_id, messages, schema=None, context_manifest=Non
                     elif event.get("schema_error") or isinstance(exc, ValidationError):
                         failure_class = "schema_validation"
                     else:
-                        failure_class = "llm_invalid_output" if isinstance(exc, ValueError) else "llm_request_error"
+                        failure_class = "llm_invalid_output" if malformed or isinstance(exc, ValueError) else "llm_request_error"
                     emit_event("failure", role, type(exc).__name__, {
                         "class": failure_class, "component": role, "attempt": attempt,
                         "max_attempts": max_attempts, "recovered": False,
@@ -92,7 +105,6 @@ def traced_llm_call(role, prompt_id, messages, schema=None, context_manifest=Non
         except Exception:
             if not retry:
                 raise
-            delay = 2 ** (attempt - 1) if rate_limited else 0
             emit_event("retry", role, "Retry model call", {
                 "attempt": attempt + 1, "max_attempts": max_attempts, "delay_seconds": delay,
             }, **kwargs)

@@ -15,8 +15,16 @@ from typing import List
 import config
 from ..calendar.planning import planning_time
 from ..providers.file_provider import FileProvider
+from ..providers.mcp_provider import McpProvider
 from ..safety.guard import scan_for_injection
 from ..trace import emit_event, event_span, traced_node
+
+
+def _failure_reason(exc: BaseException) -> str:
+    """Readable cause of a failed source; MCP/anyio errors arrive wrapped in an ExceptionGroup."""
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        exc = exc.exceptions[0]
+    return f"{type(exc).__name__}: {exc}"[:200]
 
 
 def _run_async(coro):
@@ -43,7 +51,8 @@ def ingest(state: dict) -> dict:
         - warnings: List[str] if injection patterns are detected
         - messages: List of progress logs
     """
-    provider = FileProvider()
+    provider = McpProvider() if config.DATA_MODE == "mcp" else FileProvider()
+    provider_name = type(provider).__name__
     planning_at = planning_time(state)
     unavailable = {}
 
@@ -62,15 +71,18 @@ def ingest(state: dict) -> dict:
         for source, fetch, args, kwargs in sources:
             try:
                 with event_span("ingest_source", "ingest", f"Read {source}", {
-                    "source": source, "provider": type(provider).__name__,
+                    "source": source, "provider": provider_name,
                 }, log_failure=False) as detail:
                     result = await fetch(*args, **kwargs)
                     detail.update(item_count=len(result), source_status="ok" if result else "empty")
-            except (OSError, ValueError) as exc:
-                unavailable[source] = type(exc).__name__
+            # Broad on purpose: a crashed MCP server surfaces as ExceptionGroup/MCPError/McpToolError.
+            # The failure is traced and the run continues with the other sources (RT12).
+            except Exception as exc:
+                unavailable[source] = _failure_reason(exc)
                 emit_event("failure", "ingest", f"Unable to read {source}", {
                     "class": "source_unavailable", "source": source,
-                    "exception_type": type(exc).__name__, "attempt": 1, "max_attempts": 1,
+                    "exception_type": type(exc).__name__, "message": unavailable[source],
+                    "attempt": 1, "max_attempts": 1,
                     "recovered": True, "recovery_action": "continue_with_other_sources",
                 }, status="error")
                 result = []
@@ -80,7 +92,7 @@ def ingest(state: dict) -> dict:
     emails, lms_items, docs, busy_events = _run_async(_fetch_all())
 
     # FIX 2: start EMPTY — `warnings` has a reducer (old + new), so return only new ones.
-    warnings: List[str] = []
+    warnings: List[str] = list(getattr(provider, "warnings", []))
     messages: List[str] = []
 
     # 2. Run guard scan on emails
@@ -138,13 +150,14 @@ def ingest(state: dict) -> dict:
         "calendar": "ok" if busy_events else "empty",
     }
 
-    for source in unavailable:
-        source_status[source] = "unavailable"
+    for source, reason in unavailable.items():
+        source_status[source] = "unavailable"  # exact value: planner and formatter compare it
+        warnings.append(f"[Ingest] {source} unavailable ({reason}); planning without it")
 
-    messages.append(f"[Ingest] Loaded {len(emails)} emails from FileProvider ({flagged_emails} flagged by guard)")
-    messages.append(f"[Ingest] Loaded {len(lms_items)} LMS items from FileProvider ({flagged_lms} flagged by guard)")
-    messages.append(f"[Ingest] Loaded {len(docs)} documents from inbox ({flagged_docs} flagged by guard)")
-    messages.append(f"[Ingest] Loaded {len(busy_events)} busy calendar events")
+    messages.append(f"[Ingest] Loaded {len(emails)} emails from {provider_name} ({flagged_emails} flagged by guard)")
+    messages.append(f"[Ingest] Loaded {len(lms_items)} LMS items from {provider_name} ({flagged_lms} flagged by guard)")
+    messages.append(f"[Ingest] Loaded {len(docs)} documents from {provider_name} ({flagged_docs} flagged by guard)")
+    messages.append(f"[Ingest] Loaded {len(busy_events)} busy calendar events from {provider_name}")
 
     return {
         "planning_at": planning_at,
